@@ -14,15 +14,17 @@ namespace helengine::windows {
         /// Releases the presenter without owning the bootstrap resources.
         ~DirectX11Presenter();
 
-        /// Presents the current swap-chain back buffer and returns the Present HRESULT. The default player path
+        /// Presents with the configured VSync, or interval zero for this call only when immediate is requested. The default player path
         /// ignores it; --frames runs count failures for the host fingerprint.
-        HRESULT RenderFrame();
+        HRESULT RenderFrame(bool immediate = false);
 
         /// Presents another window in the same host frame without adding a second vertical-sync wait.
-        HRESULT RenderFrameWithoutWait();
+        HRESULT RenderFrameWithoutWait(bool immediate = false);
 
     private:
         /// Stores the DirectX11 bootstrap used for rendering and presentation.
         DirectX11Bootstrap& Bootstrap;
+        /// Selects vertical synchronization once; benchmark override leaves normal launches unchanged.
+        UINT SyncInterval = 1;
     };
 }

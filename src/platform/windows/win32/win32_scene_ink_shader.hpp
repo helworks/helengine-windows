@@ -1,9 +1,9 @@
 #pragma once
 namespace helengine::windows {
-    /// <summary>Defines the inexpensive three-band palette and bounded broad conductor response shared by capture and presentation.</summary>
+    /// <summary>Defines the inexpensive seven-band palette and bounded broad conductor response shared by capture and presentation.</summary>
     inline constexpr const char* SceneInkShader=R"(
 cbuffer InkBuffer : register(b13) {float4 InkState;float4 InkAmbient;float4 InkShadowColor;float4 InkReserved;};
-float InkBand(float cosine) {return floor(saturate(cosine)*2+0.5)*0.5;}
+float InkBand(float cosine) {return floor(saturate(cosine)*6+0.5)/6;}
 // Shadow fill follows bounded light chroma while the illuminated bands retain full scene radiance.
 float3 InkLightColor(float3 color,float cosine,float visibility) {
     float3 light=max(color,0);float peak=max(light.r,max(light.g,light.b));

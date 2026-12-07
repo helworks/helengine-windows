@@ -21,7 +21,7 @@ cbuffer ForwardLights : register(b1) {
 cbuffer BaseColorBuffer : register(b3) { float4 BaseColor; };
 cbuffer RoughnessBuffer : register(b4) { float4 Roughness; };
 cbuffer EmissiveColorBuffer : register(b7) { float4 EmissiveColor; };
-cbuffer ToonBuffer : register(b8) { float4 Style; float4 Size; float4 Effects; float4 Material; float4 Shadow; float4 Blur; float4 Pearl; float4 Display; float4 Occlusion; float4 SurfaceStyle; float4 Crease; float4 DepthProjection; float4 SelectionColor; float4 SelectionBounds; };
+cbuffer ToonBuffer : register(b8) { float4 Style; float4 Size; float4 Effects; float4 Material; float4 Shadow; float4 Blur; float4 Pearl; float4 Display; float4 Occlusion; float4 SurfaceStyle; float4 Crease; float4 DepthProjection; float4 SelectionColor; float4 SelectionBounds; float4 Resin; float4 ResinLamp; };
 cbuffer ShadowBuffer : register(b2) {
     float4 ShadowMetadata;
     float4 ShadowRect0; float4 ShadowSlot0; float4x4 ShadowMatrix0;
@@ -58,7 +58,6 @@ Texture2D EnvironmentTexture : register(t12);
 Texture2D FilteredGlow : register(t13);
 Texture2D<float4> GeometryPositionTexture : register(t14);
 Texture2D<float4> GeometryNormalTexture : register(t15);
-Texture2D<float> OutlineTileTexture : register(t16);
 Texture2D<float4> DiffuseIndirectTexture : register(t26);
 Texture2D<float> AmbientVisibilityTexture : register(t27);
 SamplerState EffectSampler : register(s8);
@@ -77,7 +76,7 @@ struct MeshInput { float3 Position : POSITION; float3 Normal : NORMAL; float2 UV
 #if defined(HELENGINE_LIGHTMAP)
 struct LightmapMeshInput { float3 Position : POSITION; float3 Normal : NORMAL; float2 UV : TEXCOORD0; float2 LightmapUV : TEXCOORD1; };
 #endif
-struct MeshOutput { float4 Position : SV_POSITION; float3 WorldPosition : TEXCOORD0; float3 Normal : TEXCOORD1; float2 UV : TEXCOORD2;
+struct MeshOutput { float4 Position : SV_POSITION; float3 WorldPosition : TEXCOORD0; float3 Normal : TEXCOORD1; float2 UV : TEXCOORD2; float4 VertexColor : TEXCOORD4; nointerpolation uint ObjectPart : TEXCOORD5;
 #if defined(HELENGINE_LIGHTMAP)
 float2 LightmapUV : TEXCOORD3;
 #endif
@@ -88,11 +87,16 @@ MeshOutput GeometryVS(MeshInput input) {
     output.Position = mul(float4(input.Position, 1.0), WorldViewProjection);
     output.WorldPosition = mul(float4(input.Position, 1.0), World).xyz;
     output.Normal = mul(float4(input.Normal, 0.0), WorldNormal).xyz;
-    output.UV = input.UV;
+    output.UV = input.UV; output.VertexColor=1; output.ObjectPart=0;
 #if defined(HELENGINE_LIGHTMAP)
     output.LightmapUV = 0;
 #endif
     return output;
+}
+struct BatchMeshInput { float3 Position : POSITION; float3 Normal : NORMAL; float2 UV : TEXCOORD0; float4 Color : COLOR0; uint Part : TEXCOORD1; };
+MeshOutput BatchGeometryVS(BatchMeshInput input) {
+    MeshInput original;original.Position=input.Position;original.Normal=input.Normal;original.UV=input.UV;
+    MeshOutput output=GeometryVS(original);output.VertexColor=input.Color;output.ObjectPart=input.Part|0x80000000u;return output;
 }
 #if defined(HELENGINE_LIGHTMAP)
 MeshOutput LightmapGeometryVS(LightmapMeshInput input) {
@@ -178,6 +182,8 @@ float3 EvaluateLight(float3 normal, float3 position, float4 color, float4 direct
         }
     }
     float diffuse = saturate(dot(normal, lightDirection));
+    // Resin bypasses both ink and toon quantization, preserving smooth diffuse response.
+    if(Resin.x>0) return color.rgb*diffuse*attenuation*saturate(visibility)/3.14159265;
     if(InkState.x>0.5) return (color.w>0.5 ? color.rgb*InkBand(diffuse)*saturate(visibility) : InkLightColor(color.rgb,diffuse,visibility))*attenuation;
     float steppedDiffuse = Material.w>0.5 ? floor(diffuse * (Style.z - 1.0) + 0.5) / (Style.z - 1.0) : diffuse;
     return color.rgb * steppedDiffuse * attenuation * visibility / 3.14159265;
@@ -260,12 +266,33 @@ float3 EvaluateMetallicProbe(float3 position,float3 normal,float3 viewDirection,
     return 0;
 #endif
 }
+// Shared output encoding is defined in the composite source appended to this translation unit.
+float3 OutputSrgbToLinear(float3 color);
 GeometryOutput ShadeGeometryCore(MeshOutput input, bool pearlSurface, bool bakedSurface) {
-    GeometryOutput output;
-    output.DiffuseIndirect=0; output.AuxiliaryPart=0;
-    float4 surface = DiffuseTexture.Sample(DiffuseSampler, input.UV) * BaseColor;
+    GeometryOutput output=(GeometryOutput)0;
+    // MaterialFlags.w preserves the existing ABI: bit 0 is unlit, bit 1 is RGB font coverage.
+    // Font RGB stores per-subpixel coverage, not color; world-space glyphs use its grayscale alpha.
+    uint materialBehavior=(uint)MaterialFlags.w;
+    float4 materialColor=(input.ObjectPart&0x80000000u)!=0 ? input.VertexColor : BaseColor;
+    float4 surface = DiffuseTexture.Sample(DiffuseSampler, input.UV) * materialColor;
+    if((materialBehavior&2u)!=0) surface.rgb=materialColor.rgb;
     clip(surface.a - 0.001);
+    if((materialBehavior&1u)!=0) {
+        // Premultiply once for shared geometry blending. UI surfaces do not emit bloom, receive AO/GI,
+        // contribute AO geometry or own scene contours, regardless of the active camera effect settings.
+        output.Color=float4(surface.rgb*surface.a,surface.a);
+        output.Coverage=1;
+        return output;
+    }
     float3 normal = normalize(input.Normal);
+#if defined(HELENGINE_DEBUG_NORMALS)
+    // Store display-coded XYZ as linear RGB so blending and HDR preserve the same diagnostic colors.
+    output.Color=float4(OutputSrgbToLinear(normal*0.5+0.5),1);
+    output.Coverage=1;
+    output.GeometryPosition=float4(input.WorldPosition,1);
+    output.GeometryNormal=float4(normal,0);
+    return output;
+#endif
     if(
 #if defined(HELENGINE_LIGHTMAP)
     !bakedSurface &&
@@ -327,6 +354,35 @@ GeometryOutput ShadeGeometryCore(MeshOutput input, bool pearlSurface, bool baked
         if(LightMetadata.x>2.5) specular+=EvaluatePearlLight(normal,input.WorldPosition,viewDirection,roughness,Light2Color,Light2Direction,Light2Position,Light2Spot,visibility2);
         if(LightMetadata.x>3.5) specular+=EvaluatePearlLight(normal,input.WorldPosition,viewDirection,roughness,Light3Color,Light3Direction,Light3Position,Light3Spot,visibility3);
     }
+    // Translucent pigmented resin: smooth shading, analytic polish and grazing opacity without scene reads or PBR.
+    // Uniform material eligibility keeps ordinary scene surfaces on their existing path.
+    if(Resin.x>0) {
+        float3 viewDirection=PearlSafeDirection(CameraPosition.xyz-input.WorldPosition);
+        float grazing=1-saturate(dot(normal,viewDirection));
+        float rim=grazing*grazing;
+        float3 reflected=reflect(-viewDirection,normal);
+        float band=1-smoothstep(0.025,0.10,abs(dot(reflected,float3(0,0.8,0.6))-0.25));
+        band*=band;
+        float3 pigment=surface.rgb;
+        surface.rgb*=lerp(1.0,lerp(0.82,1.12,rim),Resin.x);
+        // Uniform accent-tinted illumination of the entire button, without a moving capsule or halo.
+        if(ResinLamp.w>0) {
+            float3 glowColor=lerp(pigment,float3(1,1,1),0.18);
+            emission+=glowColor*ResinLamp.z;
+        }
+        surface.a=lerp(surface.a,1.0,rim*0.65*Resin.x);
+        float3 coating=lerp(pigment,float3(1,1,1),0.72);
+        float keyHighlight=0;
+        if(LightMetadata.x>0.5) {
+            float3 keyDirection=Light0Color.w>0.5 ? PearlSafeDirection(Light0Position.xyz-input.WorldPosition) : PearlSafeDirection(-Light0Direction.xyz);
+            float alignment=saturate(dot(normal,PearlSafeDirection(viewDirection+keyDirection)));
+            float square=alignment*alignment;float fourth=square*square;float eighth=fourth*fourth;
+            keyHighlight=eighth*eighth*eighth*eighth*saturate(dot(normal,keyDirection));
+        }
+        // The coating reflects available light instead of adding an unlit white floor.
+        float illumination=saturate(dot(lighting,float3(0.2126,0.7152,0.0722)));
+        specular+=coating*(rim*0.04+band*0.22+keyHighlight*0.65)*illumination*Resin.x;
+    }
     float metallic=saturate(Pearl.w);
     reflection*=1.0-metallic;specular*=1.0-metallic;
     if(metallic>0) {
@@ -348,7 +404,7 @@ GeometryOutput ShadeGeometryCore(MeshOutput input, bool pearlSurface, bool baked
     output.DiffuseIndirect=float4(max(surface.rgb*diffuseIndirect*(1.0-metallic),0)*surface.a,surface.a);
     // Saved lightmaps remain a diffuse irradiance approximation; metals suppress it rather than adding baked sun twice.
     output.Color = float4(max(surface.rgb * lighting * (1.0-metallic) + specular + reflection + emission,0) * surface.a, surface.a);
-    output.Part = SurfaceStyle.x>0.5 && SurfaceStyle.y>0 ? (uint)Style.w : 0;
+    output.Part = SurfaceStyle.x>0.5 && SurfaceStyle.y>0 ? ((input.ObjectPart&0x80000000u)!=0 ? input.ObjectPart&0x007fffffu : (uint)Style.w) : 0;
 
     output.GeometryPosition = float4(input.WorldPosition,1);
     output.GeometryNormal = float4(normal,SurfaceStyle.x>0.5 ? SurfaceStyle.y : 0);
@@ -361,7 +417,7 @@ GeometryOutput ShadeGeometryCore(MeshOutput input, bool pearlSurface, bool baked
 GeometryOutput OutlineOnlyGeometryPS(MeshOutput input) {
     if(SurfaceStyle.x<0.5 || SurfaceStyle.y<=0 || MaterialFlags.z<0.5) discard;
     GeometryOutput output=(GeometryOutput)0;
-    output.AuxiliaryPart=uint2(0x00800000u | (uint)Style.w | ((uint)max(1.0,round(saturate(SurfaceStyle.y/4.0)*255.0))<<24),asuint(input.Position.z));
+    output.AuxiliaryPart=uint2(0x00800000u | ((input.ObjectPart&0x80000000u)!=0 ? input.ObjectPart&0x007fffffu : (uint)Style.w) | ((uint)max(1.0,round(saturate(SurfaceStyle.y/4.0)*255.0))<<24),asuint(input.Position.z));
     return output;
 }
 GeometryOutput ShadeGeometry(MeshOutput input, bool pearlSurface) { return ShadeGeometryCore(input,pearlSurface,false); }
@@ -520,26 +576,7 @@ float DepthSobelOutline(int2 pixel) {
     }
     return saturate(stroke);
 }
-// Tiles only mask participation; depth edges may occur anywhere within one mesh.
-float OutlineTilePS(float4 position : SV_POSITION) : SV_Target {
-    int2 origin=int2(position.xy)*32;
-    [loop] for(int y=0;y<32;++y) [loop] for(int x=0;x<32;++x) {
-        int2 pixel=origin+int2(x,y);
-        if(all(pixel<int2(Size.xy)) && any(LoadParts(pixel)!=0)) return 1;
-    }
-    return 0;
-}
-// Sixteen-pixel stroke bounds require at most one adjacent thirty-two-pixel tile in every direction.
-bool HasNearbyOutline(int2 pixel) {
-    if(SurfaceStyle.w<0.5 || (Style.x<=0 && Style.y<=0)) return false;
-    int2 tile=pixel/32;
-    int2 dimensions=(int2(Size.xy)+31)/32;
-    [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x) {
-        int2 neighbor=tile+int2(x,y);
-        if(all(neighbor>=0) && all(neighbor<dimensions) && OutlineTileTexture.Load(int3(neighbor,0))>0) return true;
-    }
-    return false;
-}
+
 // Coverage stays independent of native HDR highlight luminance.
 float3 SdrDisplayRadiance(float3 linearColor) {
     if(Display.x<0.5) return saturate(linearColor);
@@ -553,6 +590,7 @@ float3 SdrDisplayRadiance(float3 linearColor) {
 }
 // Converts straight scene color before premultiplication; Windows UI white never scales the scene.
 float3 DisplayRadiance(float3 linearColor) {
+    if(Display.w>0.5) return max(linearColor,0);
     if(Display.z>0.5) return OutputSceneScRgb(linearColor*Display.y);
     return SdrDisplayRadiance(linearColor);
 }
@@ -572,6 +610,14 @@ float4 CompositePS(float4 position : SV_POSITION) : SV_Target {
     int2 pixel=int2(position.xy-Size.zw);
     if(SelectionColor.w>0) return SelectionOutline(pixel);
     float4 color=ColorTexture.Load(int3(pixel,0));
+#if defined(HELENGINE_DEBUG_NORMALS)
+    // Bypass exposure, lighting effects and both depth/normal contours; unlit labels retain their own colors.
+    float3 diagnosticLinear=color.a>0 ? max(color.rgb/color.a,0) : 0;
+    float3 encoded=float3(diagnosticLinear.r<=0.0031308 ? diagnosticLinear.r*12.92 : 1.055*pow(diagnosticLinear.r,1.0/2.4)-0.055,
+        diagnosticLinear.g<=0.0031308 ? diagnosticLinear.g*12.92 : 1.055*pow(diagnosticLinear.g,1.0/2.4)-0.055,
+        diagnosticLinear.b<=0.0031308 ? diagnosticLinear.b*12.92 : 1.055*pow(diagnosticLinear.b,1.0/2.4)-0.055);
+    return float4((Display.z>0.5 || Display.w>0.5 ? diagnosticLinear : encoded)*color.a,color.a);
+#endif
     if(SsgiSize.z>0.5 && SsgiSize.w>0.5) return color;
 #if defined(HELENGINE_VOXEL_GI)
     if(GiCellSize.w>0.5) return color;
@@ -585,8 +631,11 @@ float4 CompositePS(float4 position : SV_POSITION) : SV_Target {
     float alpha=saturate(color.a+glowAlpha*(1-color.a));
     float3 radiance=color.rgb+glow;
     float4 outlined=float4(alpha>0 ? DisplayRadiance(radiance/max(alpha,0.00001))*alpha : 0,alpha);
-    if(!HasNearbyOutline(pixel)) return outlined;
-    const float3 ink=Display.z>0.5 ? OutputSrgbToLinear(float3(0.012,0.016,0.022)) : float3(0.012,0.016,0.022);
+#if defined(HELENGINE_DISABLE_OUTLINES)
+    return outlined;
+#endif
+    if(SurfaceStyle.w<0.5 || (Style.x<=0 && Style.y<=0)) return outlined;
+    const float3 ink=(Display.z>0.5 || Display.w>0.5) ? OutputSrgbToLinear(float3(0.012,0.016,0.022)) : float3(0.012,0.016,0.022);
     float coverage=LoadOutlineCoverage(pixel);
     float external=DepthSobelOutline(pixel);
     // Ink replaces covered foreground samples; it never expands alpha into the background.
@@ -596,11 +645,14 @@ float4 CompositePS(float4 position : SV_POSITION) : SV_Target {
 }
 // Only ink is composed here: transparent interiors and opaque contours remain untouched.
 float4 AuxiliaryOutlinePS(float4 position : SV_POSITION) : SV_Target {
+#if defined(HELENGINE_DEBUG_NORMALS) || defined(HELENGINE_DISABLE_OUTLINES)
+    return 0;
+#endif
     int2 pixel=int2(position.xy-Size.zw);
-    if(!HasNearbyOutline(pixel)) return 0;
+    if(SurfaceStyle.w<0.5 || (Style.x<=0 && Style.y<=0)) return 0;
     float coverage=LoadOutlineCoverage(pixel);
     float stroke=DepthSobelOutline(pixel);
-    const float3 ink=Display.z>0.5 ? OutputSrgbToLinear(float3(0.012,0.016,0.022)) : float3(0.012,0.016,0.022);
+    const float3 ink=(Display.z>0.5 || Display.w>0.5) ? OutputSrgbToLinear(float3(0.012,0.016,0.022)) : float3(0.012,0.016,0.022);
     return float4(ink*stroke,stroke);
 }
 float4 BlurPS(float4 position : SV_POSITION) : SV_Target {
@@ -645,19 +697,30 @@ float4 BlurPS(float4 position : SV_POSITION) : SV_Target {
 namespace helengine::windows {
     /// Describes this effect's existing variants for the common asynchronous DirectX11 compiler.
     inline std::vector<DirectX11ShaderRequest> BuildCameraToonShaderRequests(const std::string& source) {
-        const char* entries[]={"GeometryVS","GeometryPS","PearlGeometryPS","CompositeVS","CompositePS","CompositePS","BlurPS","OutlineTilePS","OutlineTilePS"};
+        const char* entries[]={"GeometryVS","GeometryPS","PearlGeometryPS","CompositeVS","CompositePS","CompositePS","BlurPS"};
         std::vector<DirectX11ShaderRequest> requests;
         for(std::size_t entry=0;entry<std::size(entries);++entry) {
             requests.push_back({source,"CameraToon",entries[entry],entry==0 || entry==3 ? "vs_5_0" : "ps_5_0",
-                D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES",entry==5 || entry==8 ? "4" : "1"}}});
+                D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES",entry==5 ? "4" : "1"}}});
         }
 #ifdef HELENGINE_LIGHTMAP
         requests.push_back({source,"CameraToon","LightmapGeometryPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
         requests.push_back({source,"CameraToon","LightmapPearlGeometryPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
         requests.push_back({source,"CameraToon","LightmapGeometryVS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
 #endif
+        requests.push_back({source,"CameraToon","BatchGeometryVS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
+        const std::string forward=source+R"(
+// Only color survives shader compilation; unused geometry outputs and their calculations are eliminated.
+float4 ForwardGeometryPS(MeshOutput input) : SV_Target0 {
+    if(SurfaceStyle.w<0) discard;
+    if(any(input.Position.xy<SelectionBounds.xy) || any(input.Position.xy>=SelectionBounds.zw)) discard;
+    float4 color=ShadeGeometryCore(input,false,false).Color;
+    return float4(color.a>0 ? DisplayRadiance(color.rgb/max(color.a,0.00001))*color.a : 0,color.a);
+}
+)";
+        requests.push_back({forward,"CameraToon","ForwardGeometryPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
         requests.push_back({source,"CameraToon","OutlineOnlyGeometryPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});
-        for(const char* entry : {"AuxiliaryOutlinePS","OutlineTilePS"})
+        for(const char* entry : {"AuxiliaryOutlinePS"})
             for(const char* samples : {"1","4"})
                 requests.push_back({source,"CameraToon",entry,"ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES",samples},{"TOON_AUXILIARY_OUTLINE","1"}}});
         requests.push_back({source+CameraGtaoShader,"CameraToon","GtaoPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,{{"TOON_SAMPLES","1"}}});

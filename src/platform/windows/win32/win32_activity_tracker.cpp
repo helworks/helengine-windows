@@ -10,6 +10,7 @@ namespace helengine::windows {
     /// <param name="message">Win32 message identifier received by the window procedure.</param>
     void Win32ActivityTracker::ObserveMessage(UINT message) {
         if(message==WM_DISPLAYCHANGE || message==WM_DPICHANGED) DisplayChangePending=true;
+        if(message==WM_SETTINGCHANGE || message==WM_THEMECHANGED) UiPreferencesChangePending=true;
         switch (message) {
             case WM_KEYDOWN:
             case WM_KEYUP:
@@ -31,6 +32,8 @@ namespace helengine::windows {
             case WM_XBUTTONDBLCLK:
             case WM_MOUSEWHEEL:
             case WM_MOUSEHWHEEL:
+            case WM_SETTINGCHANGE:
+            case WM_THEMECHANGED:
             case WM_SIZE:
             case WM_ACTIVATE:
             case WM_SETFOCUS:
@@ -46,6 +49,11 @@ namespace helengine::windows {
     /// Clears the pending transition only when the host is ready to update its existing window bounds.
     bool Win32ActivityTracker::ConsumeDisplayChange() {
         bool pending=DisplayChangePending; DisplayChangePending=false; return pending;
+    }
+
+    /// Coalesces broadcasts without forcing preference queries on ordinary input or idle frames.
+    bool Win32ActivityTracker::ConsumeUiPreferencesChange() {
+        bool pending=UiPreferencesChangePending; UiPreferencesChangePending=false; return pending;
     }
 
     /// Records activity now regardless of any message.

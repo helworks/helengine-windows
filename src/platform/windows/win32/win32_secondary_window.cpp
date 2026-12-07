@@ -1,3 +1,4 @@
+#include "platform/windows/runtime/windows_tracy_profiler.hpp"
 #include "platform/windows/win32/win32_frame_stage_timings.hpp"
 #include "platform/windows/win32/win32_presentation_health.hpp"
 #include "platform/windows/runtime/runtime_render_diagnostics.hpp"
@@ -56,12 +57,13 @@ namespace helengine::windows {
     /// Tracks overlay cursor motion without moving the user's cursor.
     bool Win32SecondaryWindow::ObserveCursorForActivity() { return HitTest && HitTest->ObserveCursorForActivity(); }
     /// Completes one drawn view and performs its own optional capture before presentation.
-    void Win32SecondaryWindow::CompleteFrame(bool synchronize, bool idle, bool finalFrame, bool sceneReady, bool renderReady) {
+    void Win32SecondaryWindow::CompleteFrame(bool synchronize, bool idle, bool finalFrame, bool sceneReady, bool renderReady, bool immediate) {
         TraceFirstFrame("resolve.begin");
         Bootstrap->ResolveOutput();
         TraceFirstFrame("resolve.end");
+        Bootstrap->EndGpuRenderSegment();
         TraceFirstFrame("hit-test.begin");
-        if (HitTest) { HitTest->SampleFrame(); }
+        if (HitTest) { HELENGINE_TRACY_ZONE_N("Frame.HitTestReadback"); HitTest->SampleFrame(); }
         TraceFirstFrame("hit-test.end");
         if (Capture && finalFrame) {
             try { Capture->CaptureToBmp(CapturePath); }
@@ -70,7 +72,7 @@ namespace helengine::windows {
             }
         }
         TraceFirstFrame("present.begin");
-        HRESULT result = synchronize ? Presenter->RenderFrame() : Presenter->RenderFrameWithoutWait();
+        HRESULT result = synchronize ? Presenter->RenderFrame(immediate) : Presenter->RenderFrameWithoutWait(immediate);
         if (FAILED(result)) {
             throw std::runtime_error("Present failed for window " + Settings.GetTag() + ": " + DirectX11HostFingerprint::DescribePresentFailure(result));
         }

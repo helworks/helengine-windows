@@ -1,3 +1,4 @@
+#include "platform/windows/runtime/windows_tracy_profiler.hpp"
 #include "platform/windows/win32/win32_camera_toon_pass.hpp"
 #include "platform/windows/win32/win32_pearl_surface_shader.hpp"
 #include "platform/windows/win32/win32_camera_toon_shader_source.hpp"
@@ -50,6 +51,10 @@ namespace helengine::windows {
             /// Stores optional selection RGB/radius and its bounded composite rectangle.
             float SelectionColor[4];
             float SelectionBounds[4];
+            /// Stores opaque resin strength; remaining lanes are reserved and zero.
+            float Resin[4];
+            /// Stores normalized capsule center, brightness and width-to-height ratio.
+            float ResinLamp[4];
         };
 
     }
@@ -62,6 +67,16 @@ namespace helengine::windows {
         if(device==nullptr) throw std::invalid_argument("Camera toon requires a graphics device.");
         Configure(outsidePixels,insidePixels,bands);
         std::string source=std::string(PearlSurfaceShader);
+        // Compile an opt-in world-normal diagnostic without modifying materials or the portable core.
+        wchar_t normalDebug[2] {};
+        if(GetEnvironmentVariableW(L"HELENGINE_DEBUG_NORMALS",normalDebug,2)==1 && normalDebug[0]==L'1') {
+            source+="#define HELENGINE_DEBUG_NORMALS 1\n";
+        }
+        // Keep contour visibility independent from the diagnostic color mode.
+        wchar_t disableOutlines[2] {};
+        if(GetEnvironmentVariableW(L"HELENGINE_DISABLE_OUTLINES",disableOutlines,2)==1 && disableOutlines[0]==L'1') {
+            source+="#define HELENGINE_DISABLE_OUTLINES 1\n";
+        }
 #ifdef HELENGINE_VOXEL_GI
         source+="#define HELENGINE_VOXEL_GI 1\n";
         source+=SceneGiShader;
@@ -95,7 +110,6 @@ namespace helengine::windows {
         const auto& geometryVS=bytecodes[0]; const auto& geometryPS=bytecodes[1]; const auto& pearlPS=bytecodes[2];
         const auto& compositeVS=bytecodes[3]; const auto& compositePS=bytecodes[4];
         const auto& compositeMSPS=bytecodes[5]; const auto& blurPS=bytecodes[6];
-        const auto& tilePS=bytecodes[7]; const auto& tileMSPS=bytecodes[8];
         Check(Device->CreateVertexShader(geometryVS->GetBufferPointer(), geometryVS->GetBufferSize(), nullptr, &GeometryVertexShader), "Create toon geometry vertex shader");
         Check(Device->CreatePixelShader(geometryPS->GetBufferPointer(), geometryPS->GetBufferSize(), nullptr, &GeometryPixelShader), "Create toon geometry pixel shader");
         Check(Device->CreatePixelShader(pearlPS->GetBufferPointer(), pearlPS->GetBufferSize(), nullptr, &PearlGeometryPixelShader), "Create pearl geometry pixel shader");
@@ -103,21 +117,27 @@ namespace helengine::windows {
         Check(Device->CreatePixelShader(compositePS->GetBufferPointer(), compositePS->GetBufferSize(), nullptr, &CompositePixelShader), "Create toon composition pixel shader");
         Check(Device->CreatePixelShader(compositeMSPS->GetBufferPointer(), compositeMSPS->GetBufferSize(), nullptr, &CompositeMultisamplePixelShader), "Create multisampled toon composition pixel shader");
         Check(Device->CreatePixelShader(blurPS->GetBufferPointer(), blurPS->GetBufferSize(), nullptr, &BlurPixelShader), "Create selected-emission blur shader");
-        Check(Device->CreatePixelShader(tilePS->GetBufferPointer(),tilePS->GetBufferSize(),nullptr,&OutlineTilePixelShader),"Create contour tile shader");
-        Check(Device->CreatePixelShader(tileMSPS->GetBufferPointer(),tileMSPS->GetBufferSize(),nullptr,&OutlineTileMultisamplePixelShader),"Create multisampled contour tile shader");
 #ifdef HELENGINE_LIGHTMAP
-        Check(Device->CreatePixelShader(bytecodes[9]->GetBufferPointer(),bytecodes[9]->GetBufferSize(),nullptr,&LightmapPixelShader),"Create baked diffuse pixel shader");
-        Check(Device->CreatePixelShader(bytecodes[10]->GetBufferPointer(),bytecodes[10]->GetBufferSize(),nullptr,&LightmapPearlPixelShader),"Create baked pearl pixel shader");
+        Check(Device->CreatePixelShader(bytecodes[7]->GetBufferPointer(),bytecodes[7]->GetBufferSize(),nullptr,&LightmapPixelShader),"Create baked diffuse pixel shader");
+        Check(Device->CreatePixelShader(bytecodes[8]->GetBufferPointer(),bytecodes[8]->GetBufferSize(),nullptr,&LightmapPearlPixelShader),"Create baked pearl pixel shader");
 #endif
-        Check(Device->CreatePixelShader(bytecodes[bytecodes.size()-7]->GetBufferPointer(),bytecodes[bytecodes.size()-7]->GetBufferSize(),nullptr,&OutlineOnlyPixelShader),"Create outline-only geometry shader");
-        const auto transparentStart=bytecodes.size()-6;
+        Check(Device->CreatePixelShader(bytecodes[bytecodes.size()-6]->GetBufferPointer(),bytecodes[bytecodes.size()-6]->GetBufferSize(),nullptr,&ForwardPixelShader),"Create direct forward toon shader");
+        Check(Device->CreatePixelShader(bytecodes[bytecodes.size()-5]->GetBufferPointer(),bytecodes[bytecodes.size()-5]->GetBufferSize(),nullptr,&OutlineOnlyPixelShader),"Create outline-only geometry shader");
+        const auto transparentStart=bytecodes.size()-4;
         Check(Device->CreatePixelShader(bytecodes[transparentStart]->GetBufferPointer(),bytecodes[transparentStart]->GetBufferSize(),nullptr,&AuxiliaryOutlinePixelShader),"Create auxiliary outline shader");
         Check(Device->CreatePixelShader(bytecodes[transparentStart+1]->GetBufferPointer(),bytecodes[transparentStart+1]->GetBufferSize(),nullptr,&AuxiliaryOutlineMultisamplePixelShader),"Create multisample auxiliary outline shader");
-        Check(Device->CreatePixelShader(bytecodes[transparentStart+2]->GetBufferPointer(),bytecodes[transparentStart+2]->GetBufferSize(),nullptr,&AuxiliaryTilePixelShader),"Create transparent tile shader");
-        Check(Device->CreatePixelShader(bytecodes[transparentStart+3]->GetBufferPointer(),bytecodes[transparentStart+3]->GetBufferSize(),nullptr,&AuxiliaryTileMultisamplePixelShader),"Create multisample transparent tile shader");
         const auto& gtao=bytecodes[bytecodes.size()-2]; const auto& gtaoFilter=bytecodes.back();
         Check(Device->CreatePixelShader(gtao->GetBufferPointer(),gtao->GetBufferSize(),nullptr,&GtaoPixelShader),"Create GTAO horizon shader");
         Check(Device->CreatePixelShader(gtaoFilter->GetBufferPointer(),gtaoFilter->GetBufferSize(),nullptr,&GtaoFilterPixelShader),"Create GTAO spatial filter");
+        const auto& staticBatchVS=bytecodes[bytecodes.size()-7];
+        Check(Device->CreateVertexShader(staticBatchVS->GetBufferPointer(),staticBatchVS->GetBufferSize(),nullptr,&StaticBatchVertexShader),"Create static batch vertex shader");
+        D3D11_INPUT_ELEMENT_DESC batchElements[]={
+            {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,24,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,32,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"TEXCOORD",1,DXGI_FORMAT_R32_UINT,0,48,D3D11_INPUT_PER_VERTEX_DATA,0}};
+        Check(Device->CreateInputLayout(batchElements,5,staticBatchVS->GetBufferPointer(),staticBatchVS->GetBufferSize(),&StaticBatchInputLayout),"Create static batch vertex layout");
         D3D11_SAMPLER_DESC sampler {};
         sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -132,7 +152,7 @@ namespace helengine::windows {
         };
         Check(Device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), geometryVS->GetBufferPointer(), geometryVS->GetBufferSize(), &InputLayout), "Create toon mesh input layout");
 #ifdef HELENGINE_LIGHTMAP
-        const auto& lightmapVS=bytecodes[11];
+        const auto& lightmapVS=bytecodes[9];
         Check(Device->CreateVertexShader(lightmapVS->GetBufferPointer(),lightmapVS->GetBufferSize(),nullptr,&LightmapVertexShader),"Create baked geometry vertex shader");
         D3D11_INPUT_ELEMENT_DESC bakedElements[]={elements[0],elements[1],elements[2],{"TEXCOORD",1,DXGI_FORMAT_R32G32_FLOAT,1,0,D3D11_INPUT_PER_VERTEX_DATA,0}};
         Check(Device->CreateInputLayout(bakedElements,4,lightmapVS->GetBufferPointer(),lightmapVS->GetBufferSize(),&LightmapInputLayout),"Create baked geometry input layout");
@@ -155,6 +175,8 @@ namespace helengine::windows {
         D3D11_RASTERIZER_DESC raster {};
         raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE; raster.DepthClipEnable = TRUE; raster.MultisampleEnable = TRUE;
         Check(Device->CreateRasterizerState(&raster, &CompositeRasterizer), "Create toon composition rasterizer");
+        raster.ScissorEnable=TRUE;
+        Check(Device->CreateRasterizerState(&raster,&CroppedCompositeRasterizer),"Create cropped composition rasterizer");
     }
 
     void Win32CameraToonPass::Configure(float outsidePixels, float insidePixels, int bands) {
@@ -163,6 +185,13 @@ namespace helengine::windows {
             throw std::invalid_argument("Camera toon requires finite outline widths from 0 to 16 pixels and 2 to 16 bands.");
         }
         OutsidePixels = outsidePixels; InsidePixels = insidePixels; Bands = bands;
+    }
+
+    /// Copies style without transferring material ownership or changing the source camera's viewport.
+    void Win32CameraToonPass::ConfigureOutputCrop(const Win32CameraToonPass& source, const D3D11_RECT& rectangle) {
+        if(rectangle.left<0 || rectangle.top<0 || rectangle.right<=rectangle.left || rectangle.bottom<=rectangle.top) throw std::invalid_argument("Camera output crop requires a positive rectangle.");
+        Configure(source.OutsidePixels,source.InsidePixels,source.Bands);
+        Effects=source.Effects; OutputCrop=rectangle; HasOutputCrop=true;
     }
 
     void Win32CameraToonPass::ConfigureEffects(const CameraToonEffectsConfiguration& configuration) {
@@ -192,22 +221,32 @@ namespace helengine::windows {
     }
 
     void Win32CameraToonPass::UploadParameters(ID3D11DeviceContext* context, float reflectivity, float bloomWeight, float blurX, float blurY, bool rawColor) {
+        HELENGINE_TRACY_DETAIL_GPU("Upload.SurfaceParameters/bytes=" + std::to_string(sizeof(ToonParameters)));
         ToonParameters parameters {
-            {OutsidePixels,InsidePixels,static_cast<float>(Bands),static_cast<float>(PartIdentifier)},
+            {OutsidePixels*PixelScale,InsidePixels*PixelScale,static_cast<float>(Bands),static_cast<float>(PartIdentifier)},
             {static_cast<float>(Width),static_cast<float>(Height),ViewportX,ViewportY},
-            {Effects.ReflectionsEnabled && EnvironmentView ? Effects.ReflectionStrength : 0.0f,Effects.BloomEnabled ? Effects.BloomStrength : 0.0f,Effects.BloomThreshold,Effects.BloomRadius},
+            {Effects.ReflectionsEnabled && EnvironmentView ? Effects.ReflectionStrength : 0.0f,Effects.BloomEnabled ? Effects.BloomStrength : 0.0f,Effects.BloomThreshold,Effects.BloomRadius*PixelScale},
             {reflectivity,bloomWeight,EnvironmentMaximumLod,Effects.ToonEnabled || MaterialToonEnabled ? 1.0f : 0.0f},
             {Effects.ShadowsEnabled ? Effects.ShadowStrength : 0.0f,Effects.ShadowSoftness,0,0},
             {blurX,blurY,0,0},
             {Effects.PearlStrength,Effects.PearlHighlight,Effects.PearlWidth,MaterialMetallic},
-            {Effects.ToneMappingEnabled ? 1.0f : 0.0f,Effects.OutputExposure(HdrOutput),HdrOutput ? 1.0f : 0.0f,0},
-            {Effects.AmbientOcclusionRadius,Effects.AmbientOcclusionBias,Effects.AmbientOcclusionPixelRadius,Effects.AmbientOcclusionEnabled && !rawColor ? Effects.AmbientOcclusionStrength : 0.0f},
+            {Effects.ToneMappingEnabled ? 1.0f : 0.0f,Effects.OutputExposure(HdrOutput),HdrOutput ? 1.0f : 0.0f,SceneLinearOutput ? 1.0f : 0.0f},
+            {Effects.AmbientOcclusionRadius,Effects.AmbientOcclusionBias,Effects.AmbientOcclusionPixelRadius*PixelScale,Effects.AmbientOcclusionEnabled && !rawColor ? Effects.AmbientOcclusionStrength : 0.0f},
             {Effects.ToonEnabled || MaterialToonEnabled ? 1.0f : 0.0f,MaterialOutlineScale,MaximumOutlineScale,OutlinedGeometrySubmitted ? 1.0f : 0.0f},
             {static_cast<float>(std::cos(Effects.CreaseAngleDegrees*0.017453292519943295)),Effects.CreaseAngleDegrees<180.0f ? 1.0f : 0.0f,0,0},
             {DepthNear,DepthFar,0,0},
             {SelectionColor[0],SelectionColor[1],SelectionColor[2],SelectionColor[3]},
-            {SelectionBounds[0],SelectionBounds[1],SelectionBounds[2],SelectionBounds[3]}
+            {SelectionBounds[0],SelectionBounds[1],SelectionBounds[2],SelectionBounds[3]},
+            {MaterialResinStrength,0,0,0},
+            {MaterialResinLamp[0],MaterialResinLamp[1],MaterialResinLamp[2],MaterialResinLamp[3]}
         };
+        if(ForwardActive) {
+            if(MaterialOutlineOnly) parameters.SurfaceStyle[3]=-1;
+            parameters.SelectionBounds[0]=HasOutputCrop ? static_cast<float>(OutputCrop.left) : ViewportX;
+            parameters.SelectionBounds[1]=HasOutputCrop ? static_cast<float>(OutputCrop.top) : ViewportY;
+            parameters.SelectionBounds[2]=HasOutputCrop ? static_cast<float>(OutputCrop.right) : ViewportX+Width;
+            parameters.SelectionBounds[3]=HasOutputCrop ? static_cast<float>(OutputCrop.bottom) : ViewportY+Height;
+        }
         context->UpdateSubresource(Parameters.Get(),0,nullptr,&parameters,0,0);
     }
 
@@ -223,11 +262,21 @@ namespace helengine::windows {
         ConfigureEffects(effects);
     }
 
-    void Win32CameraToonPass::ConfigureMaterialEffects(const void* material, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly) {
+    /// Rejects invalid state before updating the four scalar parameters of an existing resin material.
+    void Win32CameraToonPass::ConfigureResinLamp(const void* material,float x,float y,float brightness,float aspect) {
+        auto found=MaterialEffects.find(material);
+        if(found==MaterialEffects.end() || found->second[7]<=0) throw std::invalid_argument("Resin lamp material is not registered.");
+        if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(brightness)||!std::isfinite(aspect)
+            ||x<0||x>1||y<0||y>1||brightness<0||brightness>1||aspect<=0||aspect>4096)
+            throw std::invalid_argument("Resin lamp requires normalized center/brightness and a positive bounded aspect.");
+        found->second[8]=x;found->second[9]=y;found->second[10]=brightness;found->second[11]=aspect;
+    }
+    void Win32CameraToonPass::ConfigureMaterialEffects(const void* material, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly, float resinStrength) {
         if(material==nullptr || !std::isfinite(reflectivity) || reflectivity<0 || reflectivity>1 || !std::isfinite(bloomWeight) || bloomWeight<0 || bloomWeight>1) throw std::invalid_argument("Camera material effects require an exact identity and finite zero-to-one weights.");
         if(!std::isfinite(outlineScale) || outlineScale<0 || outlineScale>4) throw std::invalid_argument("Material outline scale must be finite from zero to four.");
         if(!std::isfinite(metallic) || metallic<0 || metallic>1) throw std::invalid_argument("Material metallic weight must be finite from zero to one.");
-        MaterialEffects[material]={reflectivity,bloomWeight,pearlSurface ? 1.0f : 0.0f,toonSurface ? 1.0f : 0.0f,outlineScale,metallic,outlineOnly ? 1.0f : 0.0f};
+        if(!std::isfinite(resinStrength) || resinStrength<0 || resinStrength>1) throw std::invalid_argument("Resin strength must be finite from zero to one.");
+        MaterialEffects[material]={reflectivity,bloomWeight,pearlSurface ? 1.0f : 0.0f,toonSurface ? 1.0f : 0.0f,outlineScale,metallic,outlineOnly ? 1.0f : 0.0f,resinStrength};
         MaximumOutlineScale=1.0f;
         for(const auto& entry:MaterialEffects) MaximumOutlineScale=std::max(MaximumOutlineScale,entry.second[4]);
     }
@@ -256,10 +305,27 @@ namespace helengine::windows {
         auto* buffer=Parameters.Get();context->PSSetConstantBuffers(8,1,&buffer);
     }
 
+    void Win32CameraToonPass::BindStaticBatchVertex(ID3D11DeviceContext* context) {
+        context->IASetInputLayout(StaticBatchInputLayout.Get());context->VSSetShader(StaticBatchVertexShader.Get(),nullptr,0);
+    }
+    std::array<float,12> Win32CameraToonPass::GetStaticBatchStyle(const void* material) const {
+        const auto found=MaterialEffects.find(material);
+        return found==MaterialEffects.end()?std::array<float,12>{0,0,0,0,1,0,0,0,0,0,0,0}:found->second;
+    }
+    uint32_t Win32CameraToonPass::GetStaticBatchPart(const void* owner) {
+        if(!owner)throw std::invalid_argument("Static batch contour owner is required.");
+        auto found=MeshIdentifiers.find(owner);
+        if(found==MeshIdentifiers.end()) {
+            if(NextMeshIdentifier>=8388607u)throw std::overflow_error("Static batch exhausted contour identifiers.");
+            found=MeshIdentifiers.emplace(owner,++NextMeshIdentifier).first;
+        }
+        return found->second;
+    }
     void Win32CameraToonPass::BindRegisteredGeometry(ID3D11DeviceContext* context, const void* material,bool selectiveOutlines,bool transparent,const void* owner) {
+        HELENGINE_TRACY_DETAIL_CPU("Pipeline.BindRegisteredGeometry");
         auto found=MaterialEffects.find(material);
         if(found==MaterialEffects.end()) BindGeometry(context,0,0,false,false,selectiveOutlines?0.0f:1.0f,0.0f,false,owner);
-        else BindGeometry(context,found->second[0],found->second[1],found->second[2]>0.5f,found->second[3]>0.5f,found->second[4],found->second[5],found->second[6]>0.5f,owner);
+        else BindGeometry(context,found->second[0],found->second[1],found->second[2]>0.5f,found->second[3]>0.5f,found->second[4],found->second[5],found->second[6]>0.5f,owner,found->second[7],found->second.data()+8);
         if(MaterialOutlineOnly && (Effects.ToonEnabled || MaterialToonEnabled) && MaterialOutlineScale>0) AuxiliaryOutlinesSubmitted=true;
     }
 
@@ -311,8 +377,6 @@ namespace helengine::windows {
         GeometryNormalTarget=targets->GeometryNormalTarget;
         GeometryPositionView=targets->GeometryPositionView;
         GeometryNormalView=targets->GeometryNormalView;
-        OutlineTileTarget=targets->OutlineTileTarget;
-        OutlineTileView=targets->OutlineTileView;
         Width=targets->Width;
         Height=targets->Height;
         Samples=targets->Samples;
@@ -436,15 +500,6 @@ namespace helengine::windows {
         Check(Device->CreateRenderTargetView(filteredVisibility.Get(),nullptr,&filteredVisibilityTarget),"Create filtered GTAO RTV");
         Check(Device->CreateShaderResourceView(visibility.Get(),nullptr,&visibilityView),"Create GTAO visibility SRV");
         Check(Device->CreateShaderResourceView(filteredVisibility.Get(),nullptr,&filteredVisibilityView),"Create filtered GTAO SRV");
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> outlineTiles;
-        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> outlineTileTarget;
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outlineTileView;
-        texture.Width=(width+31)/32; texture.Height=(height+31)/32;
-        texture.Format=DXGI_FORMAT_R8_UNORM; texture.SampleDesc.Count=1;
-        texture.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-        Check(Device->CreateTexture2D(&texture,nullptr,&outlineTiles),"Create contour tile mask");
-        Check(Device->CreateRenderTargetView(outlineTiles.Get(),nullptr,&outlineTileTarget),"Create contour tile RTV");
-        Check(Device->CreateShaderResourceView(outlineTiles.Get(),nullptr,&outlineTileView),"Create contour tile SRV");
         texture.Width=width; texture.Height=height;
         texture.Format = DXGI_FORMAT_R24G8_TYPELESS; texture.SampleDesc.Count = samples;
         texture.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
@@ -473,7 +528,6 @@ namespace helengine::windows {
         DiffuseIndirect=indirect;ResolvedDiffuseIndirect=resolvedIndirect;DiffuseIndirectTarget=indirectTarget;DiffuseIndirectView=indirectView;
         AmbientVisibilityTarget=visibilityTarget;AmbientVisibilityView=visibilityView;
         FilteredVisibilityTarget=filteredVisibilityTarget;FilteredVisibilityView=filteredVisibilityView;
-        OutlineTileTarget=outlineTileTarget; OutlineTileView=outlineTileView;
         Width = width; Height = height; Samples = samples;
         auto targets=std::make_shared<Win32CameraToonTargets>();
         targets->Color=Color;
@@ -513,8 +567,6 @@ namespace helengine::windows {
         targets->GeometryNormalTarget=GeometryNormalTarget;
         targets->GeometryPositionView=GeometryPositionView;
         targets->GeometryNormalView=GeometryNormalView;
-        targets->OutlineTileTarget=OutlineTileTarget;
-        targets->OutlineTileView=OutlineTileView;
         targets->Width=Width;
         targets->Height=Height;
         targets->Samples=Samples;
@@ -522,13 +574,64 @@ namespace helengine::windows {
         SharedCameraTargets[Device.Get()]=targets;
     }
 
-    void Win32CameraToonPass::Begin(ID3D11DeviceContext* context, const D3D11_VIEWPORT& viewport, UINT samples, float depthNear, float depthFar) {
+    void Win32CameraToonPass::BeginForward(ID3D11DeviceContext* context, ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth, const D3D11_VIEWPORT& viewport, bool hdr) {
+        HELENGINE_TRACY_ZONE_N("Toon.ForwardBegin"); HELENGINE_TRACY_GPU_ZONE_N("Toon.ForwardBegin");
+        if(!PipelinePrepared || !context || !color || !depth || viewport.Width<=0 || viewport.Height<=0)
+            throw std::invalid_argument("Direct toon requires prepared shaders and output color/depth with a positive viewport.");
+        ForwardActive=true;HdrOutput=hdr;SceneLinearOutput=false;PixelScale=1;
+        Width=static_cast<UINT>(std::ceil(viewport.Width));Height=static_cast<UINT>(std::ceil(viewport.Height));
+        ViewportX=viewport.TopLeftX;ViewportY=viewport.TopLeftY;
+        PartIdentifier=0;NextMeshIdentifier=0;MeshIdentifiers.clear();
+        context->OMGetBlendState(PreviousBlend.ReleaseAndGetAddressOf(),PreviousBlendFactor,&PreviousSampleMask);
+        context->PSGetConstantBuffers(8,1,PreviousParameters.ReleaseAndGetAddressOf());
+        context->PSGetShaderResources(12,1,PreviousEffectViews[1].ReleaseAndGetAddressOf());
+        context->PSGetSamplers(8,1,PreviousEffectSampler.ReleaseAndGetAddressOf());
+        context->OMGetDepthStencilState(PreviousDepth.ReleaseAndGetAddressOf(),&PreviousStencilReference);
+        context->RSGetState(PreviousRasterizer.ReleaseAndGetAddressOf());
+        context->VSGetShader(PreviousVertexShader.ReleaseAndGetAddressOf(),nullptr,nullptr);
+        context->PSGetShader(PreviousPixelShader.ReleaseAndGetAddressOf(),nullptr,nullptr);
+        context->IAGetInputLayout(PreviousLayout.ReleaseAndGetAddressOf());context->IAGetPrimitiveTopology(&PreviousTopology);
+        context->PSGetShaderResources(29,1,ForwardPreviousLut.ReleaseAndGetAddressOf());
+        context->PSGetSamplers(11,1,ForwardPreviousSampler.ReleaseAndGetAddressOf());
+        auto* lut=AcesSdrView.Get();auto* sampler=EffectSampler.Get();
+        context->PSSetShaderResources(29,1,&lut);context->PSSetSamplers(11,1,&sampler);
+        context->OMSetRenderTargets(1,&color,depth);context->RSSetViewports(1,&viewport);
+        context->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL,1,0);
+        context->OMSetBlendState(GeometryBlend.Get(),nullptr,0xFFFFFFFFu);
+    }
+
+    void Win32CameraToonPass::EndForward(ID3D11DeviceContext* context) {
+        auto* lut=ForwardPreviousLut.Get();auto* sampler=ForwardPreviousSampler.Get();auto* parameters=PreviousParameters.Get();
+        context->PSSetShaderResources(29,1,&lut);context->PSSetSamplers(11,1,&sampler);context->PSSetConstantBuffers(8,1,&parameters);
+        context->OMSetBlendState(PreviousBlend.Get(),PreviousBlendFactor,PreviousSampleMask);
+        auto* environment=PreviousEffectViews[1].Get();auto* effectSampler=PreviousEffectSampler.Get();
+        context->PSSetShaderResources(12,1,&environment);context->PSSetSamplers(8,1,&effectSampler);
+        context->OMSetDepthStencilState(PreviousDepth.Get(),PreviousStencilReference);context->RSSetState(PreviousRasterizer.Get());
+        context->VSSetShader(PreviousVertexShader.Get(),nullptr,0);context->PSSetShader(PreviousPixelShader.Get(),nullptr,0);
+        context->IASetInputLayout(PreviousLayout.Get());context->IASetPrimitiveTopology(PreviousTopology);
+        PreviousEffectViews[1].Reset();PreviousEffectSampler.Reset();PreviousDepth.Reset();PreviousRasterizer.Reset();
+        PreviousVertexShader.Reset();PreviousPixelShader.Reset();PreviousLayout.Reset();
+        ForwardPreviousLut.Reset();ForwardPreviousSampler.Reset();PreviousParameters.Reset();PreviousBlend.Reset();ForwardActive=false;
+    }
+
+    void Win32CameraToonPass::Begin(ID3D11DeviceContext* context, const D3D11_VIEWPORT& viewport, UINT samples, float depthNear, float depthFar, bool nativeResolution, float pixelScale) {
+        HELENGINE_TRACY_ZONE_N("Toon.Begin");
+        HELENGINE_TRACY_GPU_ZONE_N("Toon.Begin");
+        if(!std::isfinite(pixelScale) || pixelScale<=0 || pixelScale>1) throw std::invalid_argument("Camera pixel scale must be finite from greater than zero through one.");
+        PixelScale=pixelScale;
         if(!std::isfinite(depthNear) || !std::isfinite(depthFar) || depthNear<0 || depthFar<=depthNear) throw std::invalid_argument("Outline depth requires valid camera clip planes.");
         DepthNear=depthNear;DepthFar=depthFar;
         if(!PipelinePrepared) throw std::logic_error("Camera shaders are still loading; TryPrepare must succeed before Begin.");
         if (context == nullptr || !std::isfinite(viewport.Width) || !std::isfinite(viewport.Height)
             || viewport.Width <= 0.0f || viewport.Height <= 0.0f) throw std::invalid_argument("Camera toon requires a valid context and positive finite viewport.");
+        auto& retained=nativeResolution?NativeTargets:SceneTargets;
+        if(SharedTargets!=retained) {
+            ReleaseTargets();
+            if(retained) UseTargets(retained);
+            else {SharedTargets.reset();Width=Height=Samples=0;}
+        }
         Resize(static_cast<UINT>(std::ceil(viewport.Width)), static_cast<UINT>(std::ceil(viewport.Height)), samples);
+        retained=SharedTargets;
         context->OMGetBlendState(PreviousBlend.ReleaseAndGetAddressOf(), PreviousBlendFactor, &PreviousSampleMask);
         context->PSGetConstantBuffers(8, 1, PreviousParameters.ReleaseAndGetAddressOf());
         context->PSGetShaderResources(8, 1, PreviousColorView.ReleaseAndGetAddressOf());
@@ -543,7 +646,7 @@ namespace helengine::windows {
         ID3D11ShaderResourceView* emptyAo[2] {};context->PSSetShaderResources(26,2,emptyAo);
         context->PSGetSamplers(8,1,PreviousEffectSampler.ReleaseAndGetAddressOf());
         ID3D11ShaderResourceView* emptyEffects[9] {}; context->PSSetShaderResources(8,9,emptyEffects);
-        PartIdentifier = 0; NextMeshIdentifier=0; MeshIdentifiers.clear(); AuxiliaryOutlinesSubmitted=false; OutlinedGeometrySubmitted=false; MaterialToonEnabled=false; MaterialOutlineOnly=false; MaterialOutlineScale=1.0f; MaterialMetallic=0.0f; ViewportX = viewport.TopLeftX; ViewportY = viewport.TopLeftY;
+        PartIdentifier = 0; NextMeshIdentifier=0; MeshIdentifiers.clear(); AuxiliaryOutlinesSubmitted=false; OutlinedGeometrySubmitted=false; MaterialToonEnabled=false; MaterialOutlineOnly=false; MaterialOutlineScale=1.0f; MaterialMetallic=0.0f; MaterialResinStrength=0.0f; MaterialResinLamp={}; ViewportX = viewport.TopLeftX; ViewportY = viewport.TopLeftY;
         context->OMGetDepthStencilState(PreviousDepth.ReleaseAndGetAddressOf(), &PreviousStencilReference);
         context->RSGetState(PreviousRasterizer.ReleaseAndGetAddressOf());
         context->VSGetShader(PreviousVertexShader.ReleaseAndGetAddressOf(), nullptr, nullptr);
@@ -554,6 +657,7 @@ namespace helengine::windows {
         ID3D11RenderTargetView* targets[] = { ColorTarget.Get(), PartTarget.Get(), CoverageTarget.Get(),EmittedLightTarget.Get(),GeometryPositionTarget.Get(),GeometryNormalTarget.Get(),DiffuseIndirectTarget.Get(),AuxiliaryPartTarget.Get() };
         context->OMSetRenderTargets(8, targets, DepthTarget.Get());
         const float transparent[] = { 0, 0, 0, 0 };
+        { HELENGINE_TRACY_ZONE_N("Toon.ClearTargets"); HELENGINE_TRACY_GPU_ZONE_N("Toon.ClearTargets");
         context->ClearRenderTargetView(AuxiliaryPartTarget.Get(), transparent);
         context->ClearRenderTargetView(ColorTarget.Get(), transparent); context->ClearRenderTargetView(PartTarget.Get(), transparent);
         context->ClearRenderTargetView(CoverageTarget.Get(), transparent);
@@ -562,18 +666,21 @@ namespace helengine::windows {
         context->ClearRenderTargetView(GeometryNormalTarget.Get(),transparent);
         context->ClearRenderTargetView(DiffuseIndirectTarget.Get(),transparent);
         context->ClearDepthStencilView(DepthTarget.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        }
         D3D11_VIEWPORT local = viewport; local.TopLeftX = 0.0f; local.TopLeftY = 0.0f;
         context->RSSetViewports(1, &local);
         context->OMSetBlendState(GeometryBlend.Get(), nullptr, 0xFFFFFFFFu);
     }
 
-    void Win32CameraToonPass::BindGeometry(ID3D11DeviceContext* context, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly, const void* owner) {
+    void Win32CameraToonPass::BindGeometry(ID3D11DeviceContext* context, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly, const void* owner, float resinStrength, const float* resinLamp) {
         if (context == nullptr) throw std::invalid_argument("Camera toon geometry requires a context.");
         if(!std::isfinite(reflectivity) || reflectivity<0 || reflectivity>1 || !std::isfinite(bloomWeight) || bloomWeight<0 || bloomWeight>1) throw std::invalid_argument("Material reflection and bloom weights must be finite from zero to one.");
         if (NextMeshIdentifier >= 8388607u) throw std::overflow_error("Camera toon exhausted exactly representable part identifiers.");
         if(!std::isfinite(outlineScale) || outlineScale<0 || outlineScale>4) throw std::invalid_argument("Material outline scale must be finite from zero to four.");
         if(!std::isfinite(metallic) || metallic<0 || metallic>1) throw std::invalid_argument("Material metallic weight must be finite from zero to one.");
-        MaterialToonEnabled=toonSurface; MaterialOutlineScale=outlineScale; MaterialMetallic=metallic; MaterialOutlineOnly=outlineOnly;
+        if(!std::isfinite(resinStrength) || resinStrength<0 || resinStrength>1) throw std::invalid_argument("Resin strength must be finite from zero to one.");
+        for(std::size_t index=0;index<4;++index) MaterialResinLamp[index]=resinLamp?resinLamp[index]:0.0f;
+        MaterialResinStrength=resinStrength; MaterialToonEnabled=toonSurface; MaterialOutlineScale=outlineScale; MaterialMetallic=metallic; MaterialOutlineOnly=outlineOnly;
         if((Effects.ToonEnabled || toonSurface) && outlineScale>0) OutlinedGeometrySubmitted=true;
         if(owner) {
             auto found=MeshIdentifiers.find(owner);
@@ -582,18 +689,22 @@ namespace helengine::windows {
         } else PartIdentifier=++NextMeshIdentifier;
         UploadParameters(context,reflectivity,bloomWeight);
         context->IASetInputLayout(InputLayout.Get());
-        context->VSSetShader(GeometryVertexShader.Get(), nullptr, 0); context->PSSetShader(outlineOnly ? OutlineOnlyPixelShader.Get() : pearlSurface && Effects.PearlEnabled ? PearlGeometryPixelShader.Get() : GeometryPixelShader.Get(), nullptr, 0);
+        context->VSSetShader(GeometryVertexShader.Get(), nullptr, 0); context->PSSetShader(ForwardActive ? ForwardPixelShader.Get() : outlineOnly ? OutlineOnlyPixelShader.Get() : pearlSurface && Effects.PearlEnabled ? PearlGeometryPixelShader.Get() : GeometryPixelShader.Get(), nullptr, 0);
         ID3D11Buffer* parameters = Parameters.Get(); context->PSSetConstantBuffers(8, 1, &parameters);
         ID3D11ShaderResourceView* environment=EnvironmentView.Get(); context->PSSetShaderResources(12,1,&environment);
         ID3D11SamplerState* sampler=EffectSampler.Get(); context->PSSetSamplers(8,1,&sampler);
     }
 
-    void Win32CameraToonPass::Composite(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination, ID3D11DepthStencilView* destinationDepth, const D3D11_VIEWPORT& viewport, bool rawColor) {
+    void Win32CameraToonPass::Composite(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination, ID3D11DepthStencilView* destinationDepth, const D3D11_VIEWPORT& viewport, bool rawColor, bool sceneLinear, bool presentationHdr) {
+        HELENGINE_TRACY_ZONE_N("Toon.Composite");
+        HELENGINE_TRACY_GPU_ZONE_N("Toon.Composite");
         if (context == nullptr || destination == nullptr) throw std::invalid_argument("Camera toon composition requires a context and destination.");
         D3D11_RENDER_TARGET_VIEW_DESC outputDescription{};destination->GetDesc(&outputDescription);
-        HdrOutput=!rawColor && outputDescription.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
+        HdrOutput=!rawColor && (sceneLinear?presentationHdr:outputDescription.Format==DXGI_FORMAT_R16G16B16A16_FLOAT);
+        SceneLinearOutput=sceneLinear;
         context->OMSetRenderTargets(0, nullptr, nullptr);
         if (Samples > 1) {
+            HELENGINE_TRACY_ZONE_N("Toon.Resolve"); HELENGINE_TRACY_GPU_ZONE_N("Toon.Resolve");
             context->ResolveSubresource(ResolvedColor.Get(), 0, Color.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
             context->ResolveSubresource(ResolvedCoverage.Get(), 0, Coverage.Get(), 0, DXGI_FORMAT_R32_FLOAT);
             context->ResolveSubresource(ResolvedEmittedLight.Get(),0,EmittedLight.Get(),0,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -607,6 +718,7 @@ namespace helengine::windows {
         ID3D11Buffer* parameters = Parameters.Get(); context->PSSetConstantBuffers(8, 1, &parameters);
         ID3D11SamplerState* sampler=EffectSampler.Get(); context->PSSetSamplers(8,1,&sampler);
         if(!rawColor && Effects.AmbientOcclusionEnabled && Effects.AmbientOcclusionStrength>0 && Effects.AmbientOcclusionRadius>0 && Effects.AmbientOcclusionPixelRadius>0) {
+            HELENGINE_TRACY_ZONE_N("Toon.GTAO"); HELENGINE_TRACY_GPU_ZONE_N("Toon.GTAO");
             context->OMSetBlendState(GeometryBlend.Get(),nullptr,0xFFFFFFFFu);
             D3D11_VIEWPORT local {0,0,static_cast<float>(Width),static_cast<float>(Height),0,1};context->RSSetViewports(1,&local);
             ID3D11ShaderResourceView* geometry[]={GeometryPositionView.Get(),GeometryNormalView.Get()};context->PSSetShaderResources(14,2,geometry);
@@ -618,21 +730,9 @@ namespace helengine::windows {
             context->PSSetShader(GtaoFilterPixelShader.Get(),nullptr,0);context->Draw(3,0);
             source=nullptr;context->PSSetShaderResources(27,1,&source);context->OMSetRenderTargets(0,nullptr,nullptr);
         }
-        if(!rawColor && OutlinedGeometrySubmitted && (OutsidePixels>0 || InsidePixels>0)) {
-            // Every source pixel is visited at most once here, replacing full-screen neighborhood searches.
-            context->OMSetBlendState(GeometryBlend.Get(),nullptr,0xFFFFFFFFu);
-            D3D11_VIEWPORT tiles {0,0,static_cast<float>((Width+31)/32),static_cast<float>((Height+31)/32),0,1};
-            context->RSSetViewports(1,&tiles);
-            ID3D11RenderTargetView* target=OutlineTileTarget.Get(); context->OMSetRenderTargets(1,&target,nullptr);
-            ID3D11ShaderResourceView* parts=PartView.Get(); context->PSSetShaderResources(9,1,&parts);
-            ID3D11ShaderResourceView* coverage=CoverageView.Get(); context->PSSetShaderResources(10,1,&coverage);
-            ID3D11ShaderResourceView* normals=GeometryNormalView.Get(); context->PSSetShaderResources(15,1,&normals);
-            context->PSSetShader(Samples==4 ? OutlineTileMultisamplePixelShader.Get() : OutlineTilePixelShader.Get(),nullptr,0);
-            UploadParameters(context); context->Draw(3,0);
-            parts=nullptr; context->PSSetShaderResources(9,1,&parts); context->OMSetRenderTargets(0,nullptr,nullptr);
-        }
         if(!rawColor && ((Effects.BloomEnabled && Effects.BloomStrength>0) || SelectionColor[3]>0)) {
-            const float blurRadius=SelectionColor[3]>0 ? SelectionColor[3]*3 : Effects.BloomRadius;
+            HELENGINE_TRACY_ZONE_N("Toon.Bloom"); HELENGINE_TRACY_GPU_ZONE_N("Toon.Bloom");
+            const float blurRadius=(SelectionColor[3]>0 ? SelectionColor[3]*3 : Effects.BloomRadius)*PixelScale;
             context->OMSetBlendState(GeometryBlend.Get(),nullptr,0xFFFFFFFFu);
             D3D11_VIEWPORT reduced {0,0,static_cast<float>((Width+1)/2),static_cast<float>((Height+1)/2),0,1};
             context->RSSetViewports(1,&reduced); context->PSSetShader(BlurPixelShader.Get(),nullptr,0);
@@ -660,28 +760,25 @@ namespace helengine::windows {
         ID3D11ShaderResourceView* views[] = { ColorView.Get(), PartView.Get(), CoverageView.Get() }; context->PSSetShaderResources(8, 3, views);
         ID3D11ShaderResourceView* glow=BloomVerticalView.Get(); context->PSSetShaderResources(13,1,&glow);
         ID3D11ShaderResourceView* geometryViews[]={GeometryPositionView.Get(),GeometryNormalView.Get()}; context->PSSetShaderResources(14,2,geometryViews);
-        ID3D11ShaderResourceView* outlineTiles=OutlineTileView.Get(); context->PSSetShaderResources(16,1,&outlineTiles);
         ID3D11ShaderResourceView* aoViews[]={DiffuseIndirectView.Get(),FilteredVisibilityView.Get()};context->PSSetShaderResources(26,2,aoViews);
         ID3D11ShaderResourceView* proxyMask=AuxiliaryPartView.Get();context->PSSetShaderResources(28,1,&proxyMask);
         ID3D11ShaderResourceView* proxyDepth=DepthView.Get();context->PSSetShaderResources(30,1,&proxyDepth);
-        context->Draw(3, 0);
+        D3D11_RECT previousCrop{}; UINT previousCropCount=1;
+        if(HasOutputCrop) {
+            context->RSGetScissorRects(&previousCropCount,&previousCrop);
+            context->RSSetScissorRects(1,&OutputCrop); context->RSSetState(CroppedCompositeRasterizer.Get());
+        }
+        { HELENGINE_TRACY_ZONE_N("Toon.FinalComposite"); HELENGINE_TRACY_GPU_ZONE_N("Toon.FinalComposite"); context->Draw(3, 0); }
         if(!rawColor && AuxiliaryOutlinesSubmitted && (OutsidePixels>0 || InsidePixels>0)) {
-            // Reuse the occupancy target after opaque composition has consumed it.
-            ID3D11ShaderResourceView* unbound=nullptr; context->PSSetShaderResources(16,1,&unbound);
+            HELENGINE_TRACY_ZONE_N("Toon.AuxiliaryContours"); HELENGINE_TRACY_GPU_ZONE_N("Toon.AuxiliaryContours");
             ID3D11ShaderResourceView* contourDepth=DepthView.Get();context->PSSetShaderResources(30,1,&contourDepth);
-            ID3D11ShaderResourceView* transparent=AuxiliaryPartView.Get(); context->PSSetShaderResources(28,1,&transparent);
-            context->OMSetBlendState(GeometryBlend.Get(),nullptr,0xFFFFFFFFu);
-            D3D11_VIEWPORT tiles {0,0,static_cast<float>((Width+31)/32),static_cast<float>((Height+31)/32),0,1};
-            context->RSSetViewports(1,&tiles);
-            ID3D11RenderTargetView* tileTarget=OutlineTileTarget.Get(); context->OMSetRenderTargets(1,&tileTarget,nullptr);
-            context->PSSetShader(Samples==4 ? AuxiliaryTileMultisamplePixelShader.Get() : AuxiliaryTilePixelShader.Get(),nullptr,0);
-            context->Draw(3,0);
-            context->OMSetRenderTargets(1,&destination,nullptr); context->RSSetViewports(1,&viewport);
-            context->PSSetShaderResources(16,1,&outlineTiles);
+            ID3D11ShaderResourceView* transparent=AuxiliaryPartView.Get();context->PSSetShaderResources(28,1,&transparent);
+            context->OMSetRenderTargets(1,&destination,nullptr);context->RSSetViewports(1,&viewport);
             context->OMSetBlendState(CompositeBlend.Get(),nullptr,0xFFFFFFFFu);
             context->PSSetShader(Samples==4 ? AuxiliaryOutlineMultisamplePixelShader.Get() : AuxiliaryOutlinePixelShader.Get(),nullptr,0);
             context->Draw(3,0);
         }
+        if(HasOutputCrop) { context->RSSetScissorRects(previousCropCount,previousCropCount ? &previousCrop : nullptr); }
         aces=previousAces.Get(); context->PSSetShaderResources(29,1,&aces);
         ID3D11SamplerState* restoredAcesSampler=previousAcesSampler.Get();
         context->PSSetSamplers(11,1,&restoredAcesSampler);
@@ -707,5 +804,6 @@ namespace helengine::windows {
         PreviousDepth.Reset(); PreviousRasterizer.Reset(); PreviousVertexShader.Reset(); PreviousPixelShader.Reset(); PreviousLayout.Reset();
         PreviousBlend.Reset(); PreviousParameters.Reset(); PreviousColorView.Reset(); PreviousPartView.Reset(); PreviousCoverageView.Reset();
         ReleaseTargets();
+        SceneLinearOutput=false;
     }
 }

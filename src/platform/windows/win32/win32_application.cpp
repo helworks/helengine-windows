@@ -1,7 +1,12 @@
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+#include "platform/windows/services/win32_application_services.hpp"
+#endif
+#include "platform/windows/services/win32_ui_text_utils.hpp"
 #include "platform/windows/win32/win32_frame_rate_limit.hpp"
 #include "platform/windows/win32/win32_frame_stage_timings.hpp"
 #include "platform/windows/win32/win32_presentation_health.hpp"
 #include "platform/windows/win32/win32_secondary_window.hpp"
+#include "platform/windows/win32/win32_debug_rest.hpp"
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_desktop_host.hpp"
 
@@ -564,6 +569,9 @@ namespace helengine::windows {
             EngineCore->Dispose();
         }
         delete EngineCore;
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+        ApplicationServices.reset();
+#endif
         delete EngineAudioBackend;
         delete EngineInputBackend;
         delete EngineRenderManager3D;
@@ -612,6 +620,7 @@ namespace helengine::windows {
             CreateSecondaryWindows();
             InitializeWindowsTracyProfiler(Bootstrap->GetDevice(), Bootstrap->GetDeviceContext());
             InitializeEngineCore();
+            Win32DebugRest::Start();
             WriteLifecycleLog("Entering render loop.");
 
             if (IdleFramePacer) {
@@ -656,6 +665,7 @@ namespace helengine::windows {
 
     /// Attaches to the parent console or creates one so host and engine logs have a stable output target.
     void Win32Application::InitializeConsole() {
+        if (BinaryStdio.Initialize()) { std::ios::sync_with_stdio(true); return; }
         // Desktop hosts opt out before AllocConsole so no terminal flashes during launch or recovery.
         wchar_t hideConsole[2] {};
         if (GetEnvironmentVariableW(L"HELENGINE_HIDE_CONSOLE", hideConsole, 2) == 1 && hideConsole[0] == L'1') {
@@ -837,6 +847,13 @@ namespace helengine::windows {
         EngineRenderManager3D->ConfigureAlphaMode(renderAlphaMode, WindowModeSettings->GetOverlayBackground());
         EngineAudioBackend = new Win32AudioBackend();
         EngineInputBackend = new Win32InputBackend(MainWindow.get());
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+        const std::string documentRoot=Win32ApplicationServices::ReadDocumentRoot();
+        if(!documentRoot.empty()) {
+            ApplicationServices=std::make_unique<Win32ApplicationServices>(MainWindow->GetHandle(),*EngineRenderManager2D,*EngineRenderManager3D,documentRoot);
+            ApplicationServices->Configure(*options);
+        }
+#endif
 
         EngineRenderManager3D->AddWindow(
             reinterpret_cast<intptr_t>(MainWindow->GetHandle()),
@@ -1925,13 +1942,22 @@ namespace helengine::windows {
 
     /// Renders and presents the current frame.
     void Win32Application::RenderFrame() {
+        Win32DebugRest::Tick(Bootstrap->GetWidth(), Bootstrap->GetHeight(), Bootstrap->IsHdrOutput());
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+        if (!ApplicationServices) Win32UiTextUtils::RefreshTextScale();
+#else
+        Win32UiTextUtils::RefreshTextScale();
+#endif
         HELENGINE_TRACY_ZONE_N("Frame");
         static Win32FrameRateLimit frameRateLimit;
-        { HELENGINE_TRACY_ZONE_N("Frame.RateLimit"); frameRateLimit.Wait(); }
+        HELENGINE_TRACY_PLOT("Render.GpuBudgetSampleMs", Bootstrap->GetLatestGpuRenderMilliseconds());
+        { HELENGINE_TRACY_ZONE_N("Frame.RateLimit"); frameRateLimit.Wait(Bootstrap->GetLatestGpuRenderMilliseconds()); }
+        const bool immediateFrame = Win32ImmediateFrameRequest::Consume();
+        HELENGINE_TRACY_PLOT("Render.ImmediateFrame", immediateFrame ? 1.0 : 0.0);
         if (MultipleWindowsEnabled) {
             BeginWindowsTracyProfilerFrame();
             try {
-                RenderMultiWindowFrame();
+                RenderMultiWindowFrame(immediateFrame);
                 EmitWindowsTracyProfilerPlots();
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
                 FlushWindowsCpuProfileSink(EngineCore);
@@ -1976,6 +2002,9 @@ namespace helengine::windows {
                 frameStage = "engine_update";
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Update");
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+                    if(ApplicationServices) ApplicationServices->Refresh(ActivityTracker && ActivityTracker->ConsumeUiPreferencesChange());
+#endif
                     if (CommandLineOptions.HasFixedDelta()) {
                         EngineCore->Update(CommandLineOptions.GetFixedDeltaSeconds());
                     } else {
@@ -1998,6 +2027,8 @@ namespace helengine::windows {
                     WriteSceneDiagnosticsCheckpoint("first_frame_after_poll");
                     WriteLifecycleLog("First frame entering EngineCore->Draw().");
                 }
+                Bootstrap->BeginTemporalFrame();
+                Bootstrap->BeginGpuRenderSegment();
                 frameStage = "engine_draw";
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Draw");
@@ -2015,6 +2046,8 @@ namespace helengine::windows {
             }
 
             Bootstrap->ResolveOutput();
+            Bootstrap->EndGpuRenderSegment();
+            Bootstrap->EndTemporalFrame();
             if (BackBufferCapture && CommandLineOptions.ShouldCaptureFrame(RenderedFrameCount)) {
                 frameStage = "capture";
                 try {
@@ -2038,7 +2071,9 @@ namespace helengine::windows {
             HRESULT presentResult = S_OK;
             {
                 HELENGINE_TRACY_ZONE_N("Frame.PacingAndIdle");
-                presentResult = Presenter->RenderFrame();
+                Win32DebugRest::BeforePresent(*Bootstrap);
+                presentResult = Presenter->RenderFrame(immediateFrame);
+                Win32DebugRest::Presented(presentResult == S_OK);
                 Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(),presentResult,IsStartupSceneReady(),IsRenderedOutputReady());
             }
             if (CommandLineOptions.HasFrameLimit()) {
@@ -2123,7 +2158,8 @@ namespace helengine::windows {
             bool waitTimedOut = false;
             if (waitMilliseconds > 0) {
                 HELENGINE_TRACY_ZONE_N("Frame.PacingAndIdle");
-                DWORD waitResult = MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(waitMilliseconds), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                HANDLE frameRequested = Win32ImmediateFrameRequest::Event();
+                DWORD waitResult = MsgWaitForMultipleObjectsEx(1, &frameRequested, static_cast<DWORD>(waitMilliseconds), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (waitResult == WAIT_FAILED) {
                     throw std::runtime_error("MsgWaitForMultipleObjectsEx failed in the idle-throttled loop with error " + std::to_string(GetLastError()) + ".");
                 }
@@ -2156,7 +2192,7 @@ namespace helengine::windows {
                 frameActivityMilliseconds,
                 lastFrameStartMilliseconds,
                 IsEngineKeepAwake());
-            if (!waitTimedOut && !frameDecision.Active && frameDecision.WaitMilliseconds > 0) {
+            if (!waitTimedOut && !Win32ImmediateFrameRequest::IsPending() && !frameDecision.Active && frameDecision.WaitMilliseconds > 0) {
                 // A message that is not activity woke the wait before the idle frame was due: go back to waiting
                 // for the rest of the interval instead of rendering early. A wait that timed out renders even when
                 // the second decision still reports a millisecond or two left, because that remainder is only timer
@@ -3152,7 +3188,7 @@ namespace helengine::windows {
     }
 
     /// Commits scene work once, updates once and renders the resulting shared scene into every visible window.
-    void Win32Application::RenderMultiWindowFrame() {
+    void Win32Application::RenderMultiWindowFrame(bool immediateFrame) {
         if (!HasRenderableWindow()) {
             if (!IdleFramePacer) { WaitMessage(); }
             return;
@@ -3181,13 +3217,19 @@ namespace helengine::windows {
         TraceFirstMultiWindowFrame("input.begin","all");
         SelectMultiWindowInput();
         TraceFirstMultiWindowFrame("update.begin","all");
-        if (CommandLineOptions.HasFixedDelta()) { EngineCore->Update(CommandLineOptions.GetFixedDeltaSeconds()); }
-        else { EngineCore->Update(); }
+        { HELENGINE_TRACY_ZONE_N("Frame.Update");
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+            if(ApplicationServices) ApplicationServices->Refresh(ActivityTracker && ActivityTracker->ConsumeUiPreferencesChange());
+#endif
+            if (CommandLineOptions.HasFixedDelta()) { EngineCore->Update(CommandLineOptions.GetFixedDeltaSeconds()); }
+            else { EngineCore->Update(); }
+        }
         TraceFirstMultiWindowFrame("update.end","all");
         PollSceneTransitionDiagnostics();
         TraceFirstMultiWindowFrame("scene-diagnostics.end","all");
         bool finalFrame = CommandLineOptions.HasFrameLimit() && RenderedFrameCount + 1 == CommandLineOptions.GetFrameLimit();
         bool coreDrawCompleted = false;
+        Bootstrap->BeginTemporalFrame();
         // A visible overlay owns VSync ahead of desktop views so interaction follows its monitor's refresh rate.
         // Hidden outputs keep observing scene updates but consume no draw, hit-test or presentation work.
         Win32SecondaryWindow* pacingView = nullptr;
@@ -3208,6 +3250,7 @@ namespace helengine::windows {
             }
             EngineRenderManager3D->SelectOutputWindow(reinterpret_cast<intptr_t>(MainWindow->GetHandle()), *Bootstrap, WindowModeSettings->GetWindowMode() == Win32WindowMode::Overlay
                 ? Win32RenderAlphaMode::Premultiplied : Win32RenderAlphaMode::Straight, WindowModeSettings->GetOverlayBackground());
+            Bootstrap->BeginGpuRenderSegment();
             TraceFirstMultiWindowFrame("draw.begin","main");
             EngineCore->Draw();
             TraceFirstMultiWindowFrame("draw.end","main");
@@ -3215,14 +3258,17 @@ namespace helengine::windows {
             TraceFirstMultiWindowFrame("resolve.begin","main");
             Bootstrap->ResolveOutput();
             TraceFirstMultiWindowFrame("resolve.end","main");
+            Bootstrap->EndGpuRenderSegment();
             if (BackBufferCapture && CommandLineOptions.ShouldCaptureFrame(RenderedFrameCount)) {
                 BackBufferCapture->CaptureToBmp(CommandLineOptions.GetCapturePathForFrame(RenderedFrameCount));
             }
-            if (OverlayHitTestController) { OverlayHitTestController->SampleFrame(); }
+            if (OverlayHitTestController) { HELENGINE_TRACY_ZONE_N("Frame.HitTestReadback"); OverlayHitTestController->SampleFrame(); }
             TraceFirstMultiWindowFrame("present.begin","main");
-            HRESULT result = pacingView == nullptr ? Presenter->RenderFrame() : Presenter->RenderFrameWithoutWait();
+            Win32DebugRest::BeforePresent(*Bootstrap);
+            HRESULT result = pacingView == nullptr ? Presenter->RenderFrame(immediateFrame) : Presenter->RenderFrameWithoutWait(immediateFrame);
             if (FAILED(result)) { throw std::runtime_error(DirectX11HostFingerprint::DescribePresentFailure(result)); }
             Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(),result,IsStartupSceneReady(),IsRenderedOutputReady());
+            Win32DebugRest::Presented(result == S_OK);
             TraceFirstMultiWindowFrame("present.end","main");
             if (HostFingerprint) { HostFingerprint->RecordPresent(result); }
             if (CommandLineOptions.HasFrameLimit()) {
@@ -3250,15 +3296,17 @@ namespace helengine::windows {
             if (output.GetWidth() != width || output.GetHeight() != height) { output.Resize(width, height); }
             EngineRenderManager3D->SelectOutputWindow(handle, output, view->GetMode() == Win32WindowMode::Overlay
                 ? Win32RenderAlphaMode::Premultiplied : Win32RenderAlphaMode::Straight, Win32OverlayBackground::Transparent);
+            Bootstrap->BeginGpuRenderSegment();
             TraceFirstMultiWindowFrame("draw.begin",view->GetTag().c_str());
             if (!coreDrawCompleted) { EngineCore->Draw(); coreDrawCompleted = true; }
             else { EngineRenderManager3D->Draw(); }
             TraceFirstMultiWindowFrame("draw.end",view->GetTag().c_str());
-            view->CompleteFrame(view.get() == pacingView, CurrentFrameIsIdle, finalFrame,IsStartupSceneReady(),IsRenderedOutputReady());
+            view->CompleteFrame(view.get() == pacingView, CurrentFrameIsIdle, finalFrame,IsStartupSceneReady(),IsRenderedOutputReady(), immediateFrame);
             TraceFirstMultiWindowFrame("present.end",view->GetTag().c_str());
         }
         EngineRenderManager3D->SelectOutputWindow(reinterpret_cast<intptr_t>(MainWindow->GetHandle()), *Bootstrap, WindowModeSettings->GetWindowMode() == Win32WindowMode::Overlay
             ? Win32RenderAlphaMode::Premultiplied : Win32RenderAlphaMode::Straight, WindowModeSettings->GetOverlayBackground());
+        Bootstrap->EndTemporalFrame();
         TraceFirstMultiWindowFrame("completed","all");
         HasCompletedFirstMultiWindowFrame=true;
         if (CommandLineOptions.HasFrameLimit()) { RenderedFrameCount++; }

@@ -10,6 +10,10 @@ namespace helengine::windows {
 /// <summary>Owns resolved native material bindings while dynamic frame/object constants remain owned by the renderer.</summary>
 class DirectX11PreparedMaterial final {
 public:
+    /// <summary>Preserves the exact authored base-color constant for per-vertex static batching.</summary>
+    float StaticBaseColor[4]={};
+    /// <summary>Only materials with the standard 16-byte color contract may merge across colors.</summary>
+    bool HasStaticBaseColor=false;
     /// <summary>Retains an immutable content-shared constant resource, or an explicit missing slot to clear.</summary>
     struct Constant {
         /// <summary>Preserves the original shader register used by both vertex and pixel stages.</summary>
@@ -34,5 +38,33 @@ public:
     std::vector<Constant> Constants;
     /// <summary>Retains authored sampled texture identities, excluding engine-managed shadow resources.</summary>
     std::vector<Texture> Textures;
+    /// <summary>Preserves declared material constants, including explicit missing values, ahead of scene defaults.</summary>
+    bool OwnsConstantRegister(int32_t slot) const {
+        for(const auto& binding:Constants) if(binding.Slot==slot) return true;
+        return false;
+    }
+    /// <summary>Preserves declared material textures and their samplers even when the authored texture is null.</summary>
+    bool OwnsTextureRegister(int32_t slot) const {
+        for(const auto& binding:Textures) if(binding.Slot==slot) return true;
+        return false;
+    }
+    /// <summary>Fills only unclaimed scene registers after material binding; paper b1/t1 must never become light/shadow data.</summary>
+    void BindUnclaimedSceneResources(ID3D11DeviceContext* context,ID3D11Buffer* forwardLights,
+        ID3D11Buffer* shadows,ID3D11ShaderResourceView* shadowAtlas,ID3D11SamplerState* shadowSampler) const {
+        if(!OwnsConstantRegister(1)) context->PSSetConstantBuffers(1,1,&forwardLights);
+        if(!OwnsConstantRegister(2)) context->PSSetConstantBuffers(2,1,&shadows);
+        if(!OwnsTextureRegister(1)) {
+            context->PSSetShaderResources(1,1,&shadowAtlas);
+            context->PSSetSamplers(1,1,&shadowSampler);
+        }
+        for(UINT slot=2;slot<6;++slot) if(!OwnsTextureRegister(static_cast<int32_t>(slot))) {
+            ID3D11ShaderResourceView* empty=nullptr;
+            context->PSSetShaderResources(slot,1,&empty);
+        }
+        if(!OwnsTextureRegister(2)) {
+            ID3D11SamplerState* empty=nullptr;
+            context->PSSetSamplers(2,1,&empty);
+        }
+    }
 };
 }

@@ -14,8 +14,11 @@ struct PSInput {
 };
 
 float4 PSMain(PSInput input) : SV_TARGET {
-    float4 color=DiffuseTexture.Sample(DiffuseSampler, input.UV) * input.Color;
-    return float4(OutputUiColor(color.rgb),color.a);
+    float4 color=DiffuseTexture.Sample(DiffuseSampler, input.UV);
+    // Offscreen layers are premultiplied; the UI's source-over blend consumes straight source colors.
+    if(NativeOutput.z>0.5) color.rgb=color.a>0.000001 ? color.rgb/color.a : float3(0,0,0);
+    color*=input.Color;
+    return float4(NativeOutput.w>0.5 ? color.rgb : OutputUiColor(color.rgb),color.a);
 }
 
 float4 FontGrayscalePS(PSInput input) : SV_TARGET {

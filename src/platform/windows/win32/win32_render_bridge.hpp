@@ -1,7 +1,10 @@
+#include "platform/windows/directx11/directx11_static_batch_queue.hpp"
+#include "platform/windows/directx11/directx11_static_mesh_batch.hpp"
 #pragma once
 #include "platform/windows/win32/win32_frame_readiness.hpp"
 #include "platform/windows/win32/win32_material_rasterizer_state.hpp"
 #include "platform/windows/win32/win32_material_output_state.hpp"
+#include "platform/windows/services/win32_system_text_backend.hpp"
 
 #ifdef DrawText
 #undef DrawText
@@ -9,6 +12,7 @@
 
 #include "platform/windows/directx11/directx11_material_binding_cache.hpp"
 #include "platform/windows/directx11/directx11_constant_data_pool.hpp"
+#include "platform/windows/directx11/directx11_composed_frame_cache.hpp"
 #include "platform/windows/directx11/directx11_prepared_material.hpp"
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -17,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +40,9 @@
 #endif
 
 #if __has_include("RenderManager2D.hpp")
+#include "MaterialTextureSampling.hpp"
+#include "RenderTarget.hpp"
+#include "ITextureReadbackOperation.hpp"
 class LightComponent;
 class DirectionalLightComponent;
 class SpotLightComponent;
@@ -43,6 +51,7 @@ class RenderCommandListBuilder2D;
 class RenderCommandList2D;
 
 #include "Core.hpp"
+#include "int4.hpp"
 #include "FontAsset.hpp"
 #include "ICamera.hpp"
 #include "IRenderVisitor2D.hpp"
@@ -72,6 +81,7 @@ class RenderCommandList2D;
 namespace helengine::windows {
     class DirectX11Bootstrap;
     class Win32RenderManager2D;
+    class Win32CameraTemporalPass;
 
 #if __has_include("RenderManager2D.hpp")
     /// Stores one uploaded mesh resource that can be drawn by the Windows DirectX11 bridge.
@@ -85,6 +95,9 @@ namespace helengine::windows {
         /// <summary>Retains original positions, normals, UV0 and element order independently from voxel transport.</summary>
         std::shared_ptr<hellm::Mesh> LightmapMesh;
 #endif
+        /// <summary>Retains immutable source vertices for static batch rebuilding without readback.</summary>
+        std::shared_ptr<DirectX11StaticMeshSource> StaticGeometry;
+
         /// Stores the GPU vertex buffer built from the packaged mesh.
         Microsoft::WRL::ComPtr<ID3D11Buffer> VertexBuffer;
 
@@ -139,6 +152,15 @@ namespace helengine::windows {
         /// Stores the shader resource view used for sampling.
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ShaderResourceView;
 
+        /// Owns optional camera color attachment, absent for ordinary uploaded textures.
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> TargetView;
+        /// Owns optional retained camera depth/stencil storage.
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> DepthView;
+        /// Enables mip generation only after camera writes finish.
+        bool GenerateMips = false;
+        /// Distinguishes internal linear HDR color caches from authored SDR image/paint targets.
+        bool LinearHdrColor = false;
+
         /// Stores the dimensions of the canonical resource for duplicate-id validation.
         int32_t Width = 0;
 
@@ -160,6 +182,24 @@ namespace helengine::windows {
 
         /// Creates the native renderer bridge for one DirectX11 bootstrap and its shared active 2D renderer.
         Win32RenderManager3D(DirectX11Bootstrap& bootstrap, Win32RenderManager2D& renderManager2D);
+#if __has_include("PaintMaterialLayoutFactory.hpp")
+        /// <summary>Registers generic GPU-painted paper using the existing authored-material pipeline and fixed portable layout.</summary>
+        RuntimeMaterial* CreatePaintingMaterial(std::span<const uint8_t> vertex,std::span<const uint8_t> pixel);
+#endif
+        /// Creates a single-sample transparent camera target owned by the normal texture registry.
+        RenderTarget* CreateRenderTarget(int32_t width, int32_t height) override;
+        /// Creates a complete filterable mip chain for perspective layer inspection.
+        RenderTarget* CreateMipmappedRenderTarget(int32_t width, int32_t height) override;
+#if __has_include("PaintMaterialLayoutFactory.hpp")
+        /// Registers the initialized painting shader pair for transparent layer materials.
+        void RegisterTextureLayerShaders(std::span<const uint8_t> vertex, std::span<const uint8_t> pixel);
+        /// Creates a two-sided transparent instance borrowing an existing premultiplied texture.
+        RuntimeMaterial* CreateTextureLayerMaterial(RuntimeTexture* texture) override;
+#endif
+        /// <summary>Destroys Windows-only camera resources without exposing SDK types through portable engine headers.</summary>
+        ~Win32RenderManager3D() override;
+        /// Releases a retained pass synchronously with camera removal, preventing pointer-reuse cache collisions.
+        void ReleaseCameraColorCache(ICamera* camera) override;
 
         /// Applies the back-buffer alpha mode and the overlay background once at startup, before the first Draw.
         /// Straight keeps today's clears and the inherited 3D blend state byte for byte; Premultiplied premultiplies
@@ -172,6 +212,23 @@ namespace helengine::windows {
 
         /// Enables validated viewport-local toon shading for one live camera, or explicitly removes its registration.
         void ConfigureCameraToon(ICamera* camera, bool enabled, float outsidePixels, float insidePixels, int bands);
+        /// Presents one isolated object layer inside a screen rectangle using a shared source lens, lights and style.
+        void ConfigureCameraOutputCrop(ICamera* camera, ICamera* source, const D3D11_RECT& rectangle);
+        /// Seeds a camera's depth from a same-projection opaque geometry queue without copying its color or contours.
+        void ConfigureCameraDepthOccluder(ICamera* camera, ICamera* occluder);
+
+        /// <summary>Configures optional shared-device DLSS and the measured GPU budget without changing output dimensions.</summary>
+        void ConfigureDlss(int mode,bool dynamicResolution,double gpuBudgetMilliseconds);
+        /// <summary>Opts one scene camera into its own independent temporal and alpha history.</summary>
+        void ConfigureCameraDlss(ICamera* camera,bool enabled);
+        /// <summary>Registers a native-resolution 3D subtree; its geometry still uses camera projection and scene occlusion.</summary>
+        void ConfigureNativeResolutionEntity(Entity* entity,bool enabled);
+        /// <summary>Reports disabled, successfully evaluated, unavailable or warming-up DLSS without claiming a spatial resize is DLSS.</summary>
+        int GetDlssStatus() const;
+        /// <summary>Returns the last primary scene viewport's rendered width/height and output width/height; zero means no completed scene pass.</summary>
+        ::int4 GetSceneRenderResolution() const;
+        /// Reports the measured GPU work of all output windows, without deriving it from FPS.
+        double GetGpuRenderMilliseconds() const;
 
         /// Configures independent effects on an already registered camera; legacy registration defaults remain unchanged.
         void ConfigureCameraToonEffects(ICamera* camera, const CameraToonEffectsConfiguration& configuration);
@@ -181,7 +238,9 @@ namespace helengine::windows {
 
 
         /// Registers per-camera material styling; outlineOnly emits transparent contours without a visible surface.
-        void ConfigureCameraToonMaterialEffects(ICamera* camera, RuntimeMaterial* material, float reflectivity, float bloomWeight, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false);
+        /// Updates an opted-in material's UV-space resin capsule without creating a scene light.
+        void ConfigureCameraResinLamp(ICamera* camera, RuntimeMaterial* material, float x, float y, float brightness, float aspect);
+        void ConfigureCameraToonMaterialEffects(ICamera* camera, RuntimeMaterial* material, float reflectivity, float bloomWeight, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false, float resinStrength = 0.0f);
 
         /// Uploads explicit RGBA wallpaper pixels and generates filtered environment mips on the render thread.
         void SetCameraToonEnvironment(ICamera* camera, uint32_t width, uint32_t height, const uint8_t* rgbaBytes, std::size_t byteCount);
@@ -391,6 +450,21 @@ namespace helengine::windows {
 
         /// Owns opt-in resources by exact camera identity; ordinary cameras never enter the toon pipeline.
         std::unordered_map<ICamera*, std::unique_ptr<Win32CameraToonPass>> CameraToonPasses;
+        /// Borrows lighting sources for object-only output rectangles; geometry visibility stays private.
+        std::unordered_map<ICamera*, ICamera*> CameraCropSources;
+        /// Borrows explicitly paired geometry queues until either camera is unregistered.
+        std::unordered_map<ICamera*, ICamera*> CameraDepthOccluders;
+        /// Suppresses all MRT writes while the occluding geometry fills the receiving camera's depth.
+        Microsoft::WRL::ComPtr<ID3D11BlendState> DepthOccluderBlend;
+        /// Identifies the bounded depth-only queue traversal, including material state changes.
+        bool DepthOccluderActive = false;
+        /// Draws the paired slab into the current camera's depth target before its visible objects.
+        void RenderCameraDepthOccluder(ICamera* camera);
+        /// Resolves an output crop to its authored lighting owner before choosing the scene ink path.
+        bool UsesSceneInk(ICamera* camera) const;
+        /// Keeps cropped geometry on the same ink shader path as its source camera.
+        bool UsesSceneInkPass(const Win32CameraToonPass* pass) const;
+
 
         /// Borrows the registered helper only while its camera's mesh queue is executing.
         Win32CameraToonPass* ActiveToonPass = nullptr;
@@ -476,14 +550,34 @@ namespace helengine::windows {
         /// <summary>Applies authored scene alpha/depth choices while preserving opaque toon geometry auxiliaries.</summary>
         void ApplyMaterialOutput(RuntimeMaterial* material);
 
-        /// Applies the shader and resource bindings for one runtime material.
-        void ApplyMaterial(RuntimeMaterial* material);
+        /// Applies material resources and validation, installing its shader only when the camera pass does not own it.
+        void ApplyMaterial(RuntimeMaterial* material, bool bindShader);
+        /// <summary>Collects fully compatible static drawables, leaving unsupported objects on the ordinary path.</summary>
+        bool QueueStaticDrawable(IDrawable3D* drawable);
+        /// <summary>Submits one indexed draw for each compatible opaque run before an ordering barrier.</summary>
+        void FlushStaticDrawables();
+        /// <summary>Begins a retained static batch traversal for one camera and shader pass.</summary>
+        void BeginStaticDrawables(ICamera* camera,int pass);
+        /// <summary>Flushes the last run and releases cached groups no longer visible in this traversal.</summary>
+        void EndStaticDrawables();
+        /// <summary>Owns independent retained batches for camera color, motion and native-resolution passes.</summary>
+        std::unordered_map<ICamera*,std::unordered_map<int,DirectX11StaticBatchQueue>> StaticQueues;
+        /// <summary>Borrows the queue active only during a camera's ordered traversal.</summary>
+        DirectX11StaticBatchQueue* ActiveStaticQueue=nullptr;
+        /// <summary>Overrides one representative draw with its retained combined geometry during flush.</summary>
+        DirectX11StaticMeshBatch* SubmittedStaticBatch=nullptr;
+        /// <summary>Counts source submesh draws replaced by combined submissions during the current shared frame.</summary>
+        uint64_t StaticSourceDraws=0;
+        /// <summary>Counts actual combined draw calls submitted during the current shared frame.</summary>
+        uint64_t StaticBatchDraws=0;
+        /// <summary>Counts geometry uploads performed by invalidated static batches during this output draw.</summary>
+        uint64_t StaticBatchRebuilds=0;
 
         /// Applies authored material constant-buffer payloads for one runtime material while leaving engine-managed buffers untouched.
         void BindMaterialConstantBuffers(const DirectX11PreparedMaterial& material);
 
         /// Binds the resolved runtime material textures to the pixel shader slots consumed by the Windows forward path.
-        void BindMaterialTextures(const DirectX11PreparedMaterial& material);
+        void BindMaterialTextures(const DirectX11PreparedMaterial& material,bool painting=false,MaterialTextureSampling sampling=MaterialTextureSampling::Default);
 
         /// Resolves one runtime texture for the requested material binding name after applying parent-material inheritance.
         RuntimeTexture* ResolveMaterialTexture(ShaderRuntimeMaterial* material, HeCppString bindingName);
@@ -521,6 +615,30 @@ namespace helengine::windows {
         /// Stores the DirectX11 bootstrap used for device access and presentation resources.
         DirectX11Bootstrap& Bootstrap;
 
+        /// Borrows the active camera target only during its render pass; null selects the presentation surface.
+        Win32TextureResource* ActiveRenderTarget = nullptr;
+        /// Owns isolated color targets; each target includes a private depth attachment and is bounded by the renderer budget.
+        std::unordered_map<ICamera*, RenderTarget*> ColorLayerTargets;
+        /// Stores only successfully rendered generations; an interrupted pass is never reused.
+        std::unordered_map<ICamera*, std::array<int64_t, 3>> ColorLayerRevisions;
+        /// Total retained color/depth storage, capped at 64 MiB; excess passes render directly.
+        uint64_t ColorLayerBytes = 0;
+        /// Reserves a complete image before admitting optional per-camera images into the same budget.
+        uint64_t CompositionReserveBytes = 0;
+        /// Tracks the encoding shared by all retained camera allocations; changes retire them together.
+        bool ColorCacheHdr = false;
+        /// Invalidates retained authored white when Windows reference-white calibration changes.
+        float ColorCacheWhiteScale = 1;
+        /// Refreshes or composes one explicitly independent camera pass; false requests ordinary rendering.
+        bool RenderCachedColorLayer(ICamera* camera, bool firstCamera);
+        /// Owns a bounded exact copy of the complete primary SDR/HDR composition, excluding the live debug overlay.
+        DirectX11ComposedFrameCache ComposedFrame;
+        /// Reuses storage for ordered pre-render and post-render identities without allocating on stable frames.
+        std::vector<uint64_t> CompositionKey, VerifiedCompositionKey;
+        /// Builds an exact key only when every visible substantive pass has an explicit invalidation contract.
+        bool BuildCompositionKey(List<ICamera*>* cameras, std::vector<uint64_t>& key);
+        /// Borrows the current output color texture for one copy without retaining swapchain resources across frames.
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> GetCompositionOutput();
         /// Borrows the presentation surface selected for the current view; its device is shared with Bootstrap.
         DirectX11Bootstrap* OutputBootstrap;
 
@@ -550,6 +668,15 @@ namespace helengine::windows {
 
         /// Stores the default sampler state used by material texture bindings.
         Microsoft::WRL::ComPtr<ID3D11SamplerState> TextureSamplerState;
+        /// <summary>Owns the generic painting layout's explicit linear-clamp sampler independently of wrap-sampled authored materials.</summary>
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> PaintingSamplerState;
+        /// Owns the root cloned by transparent layer instances, disposed with the renderer.
+        ShaderRuntimeMaterial* TextureLayerRoot = nullptr;
+        /// Caches the portable 16x repeat and clamp policies on the shared device.
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> RepeatAnisotropicSampler, ClampAnisotropicSampler;
+        /// Retains initialized native bytecodes so material creation never compiles synchronously.
+        std::vector<uint8_t> TextureLayerVertex, TextureLayerPixel;
+
 
         /// Stores the 1x1 opaque-white texture used by non-textured standard materials on the Windows 3D bridge.
         Microsoft::WRL::ComPtr<ID3D11Texture2D> WhiteTextureFallback;
@@ -619,6 +746,28 @@ namespace helengine::windows {
 
         /// Caches the active camera view-projection matrix while visiting one render queue.
         ::float4x4 CurrentViewProjection;
+        /// <summary>Owns isolated histories only for explicitly eligible room/Glass cameras.</summary>
+        std::unordered_map<ICamera*,std::unique_ptr<Win32CameraTemporalPass>> CameraTemporalPasses;
+        /// <summary>Assigns stable SDK viewport identifiers without truncating native camera pointers.</summary>
+        std::unordered_map<ICamera*,uint32_t> CameraTemporalIds;
+        /// <summary>Allocates monotonically increasing viewport identities during the renderer lifetime.</summary>
+        uint32_t NextTemporalViewportId=1;
+        /// <summary>Borrows explicitly registered native 3D subtree roots until their removal.</summary>
+        std::unordered_set<Entity*> NativeResolutionEntities;
+        /// <summary>Filters the current camera queue while preserving ordinary capture and shadow behavior.</summary>
+        Win32CameraTemporalPass* ActiveTemporalPass=nullptr;
+        /// <summary>Selects the dedicated real-motion pass instead of material color rendering.</summary>
+        bool TemporalMotionPass=false;
+        /// <summary>Selects native 3D geometry after successful reconstruction.</summary>
+        bool NativeResolutionPass=false;
+        /// <summary>Records actual successful SDK evaluation for honest settings status.</summary>
+        bool DlssEvaluated=false;
+        /// <summary>Records actual completed primary scene extents, excluding Glass and small auxiliary viewports.</summary>
+        ::int4 SceneRenderResolution{};
+        /// <summary>Recognizes text meshes and explicitly registered native 3D ancestor identities.</summary>
+        bool IsNativeResolutionDrawable(IDrawable3D* drawable) const;
+        /// <summary>Draws the current object's real deformation and material alpha into dedicated motion/depth.</summary>
+        void DrawTemporalMotion(IDrawable3D* drawable,Win32RuntimeModel* model,const ::float4x4& worldViewProjection);
 
         /// Caches the active directional shadow view-projection matrix while the shadow pass visits the scene.
         ::float4x4 CurrentShadowViewProjection;
@@ -675,7 +824,7 @@ namespace helengine::windows {
         void BindPremultipliedDestinationBlendState();
 
         /// Restores native UI/forward encoding at b13 after scene passes use their own ink parameters.
-        void BindOutputEncoding();
+        void BindOutputEncoding(bool premultipliedSource=false,bool linearSource=false);
 
         /// Returns the number of uploaded texture resources currently cached by the Windows bridge.
         std::size_t GetTextureResourceCount() const;
@@ -685,6 +834,13 @@ namespace helengine::windows {
 
         /// Builds a placeholder runtime texture from raw asset metadata.
         RuntimeTexture* BuildTextureFromRaw(TextureAsset* data) override;
+        /// Uploads immutable authored pixels with a complete mip chain for perspective sampling.
+        RuntimeTexture* BuildMipmappedTextureFromRaw(TextureAsset* data) override;
+    private:
+        /// Shares validation and resource ownership while preserving the requested mip policy.
+        RuntimeTexture* UploadRawTexture(TextureAsset* data, bool mipmapped);
+    public:
+
 
         /// Borrows the shared graphics device for native offscreen producers on the render thread.
 #ifdef HELENGINE_LIGHTMAP
@@ -697,7 +853,16 @@ namespace helengine::windows {
         ID3D11DeviceContext* GetGraphicsContext() const;
 
         /// Registers a same-device RGBA8 shader resource without a CPU upload. ReleaseTexture releases the returned owner.
-        RuntimeTexture* ImportGpuTexture(ID3D11Texture2D* texture);
+        RuntimeTexture* ImportGpuTexture(ID3D11Texture2D* texture, bool premultipliedAlpha = false);
+
+        /// Creates color/depth attachments and registers their runtime texture owner.
+        RenderTarget* CreateCameraTarget(int32_t width, int32_t height, bool mipmapped, bool linearHdr=false);
+        /// Validates camera ownership and selects the target for subsequent 2D and 3D draws.
+        Win32TextureResource* SelectCameraTarget(RenderTarget* target);
+        /// Composes a premultiplied, full-output retained pass with exact one-to-one texel mapping.
+        bool CompositeColorLayer(RenderTarget* target);
+        /// Polls a bounded readback without stalling painting or presentation.
+        ITextureReadbackOperation* ReadTextureRegionAsyncCore(RuntimeTexture* texture, int32_t x, int32_t y, int32_t width, int32_t height) override;
 
         /// Returns whether runtime font atlases support RGB coverage with grayscale fallback.
         bool get_SupportsRgbFontCoverage() override;
@@ -742,6 +907,10 @@ namespace helengine::windows {
             int32_t sourceRowPitch) override;
 
     private:
+#if __has_include("ISystemTextBackend.hpp")
+        /// Owns native DirectWrite system typography for the renderer and its retained command builder.
+        std::unique_ptr<Win32SystemTextBackend> SystemText;
+#endif
         /// Returns false while common backend shader loading is pending; creates 2D resources only once ready.
         bool EnsurePipelineState();
         /// Creates fixed composition state independently of any HLSL loading.
@@ -767,7 +936,7 @@ namespace helengine::windows {
         ID3D11ShaderResourceView* ResolveTextureResourceView(RuntimeTexture* texture) const;
 
         /// Returns false before state mutation when quad/font shaders are pending; otherwise binds the draw state.
-        bool PrepareTexturedQuadDraw(ID3D11ShaderResourceView* textureView, bool rgbFontCoverage = false, bool allowClearType = true);
+        bool PrepareTexturedQuadDraw(ID3D11ShaderResourceView* textureView, bool rgbFontCoverage = false, bool allowClearType = true, bool premultipliedSource = false, bool linearSource = false);
 
         /// Draws one textured quad in window-space pixel coordinates.
         void DrawTexturedQuad(
@@ -786,7 +955,7 @@ namespace helengine::windows {
             ID3D11ShaderResourceView* textureView,
             SpriteQuad2D quad,
             float4 sourceRect,
-            byte4 color);
+            byte4 color, bool premultipliedSource=false);
 
         /// Uploads quad vertices into the reusable dynamic buffer and issues one draw from the written range.
         void DrawQuadVertices(const void* vertices, UINT vertexCount);
@@ -815,6 +984,8 @@ namespace helengine::windows {
         /// Stores the DirectX11 bootstrap used for texture uploads.
         DirectX11Bootstrap& Bootstrap;
 
+        /// Borrows the active camera target only during its render pass; null selects the presentation surface.
+        Win32TextureResource* ActiveRenderTarget = nullptr;
         /// Borrows the presentation surface selected for the current view; its device is shared with Bootstrap.
         DirectX11Bootstrap* OutputBootstrap;
 

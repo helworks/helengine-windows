@@ -72,6 +72,15 @@ namespace helengine::windows {
         TracyPlot(name, value);
     }
 
+    /// Keeps ordinary runs free of per-draw strings and extra timestamp queries; no diagnostic files are written.
+    bool IsWindowsTracyRenderDetailEnabled() {
+        static const bool enabled = [] {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"HELENGINE_PROFILE_RENDER_DETAIL", value, 2) == 1 && value[0] == L'1';
+        }();
+        return enabled && TracyIsConnected;
+    }
+
     /// Returns the initialized Direct3D profiler context used by GPU zone macros.
     TracyD3D11Ctx GetWindowsTracyProfilerGpuContext() {
         return WindowsTracyProfilerGpuContext;

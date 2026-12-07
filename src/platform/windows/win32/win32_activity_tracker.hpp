@@ -20,6 +20,9 @@ namespace helengine::windows {
         /// Consumes one coalesced display/DPI change delivered through any attached window callback.
         bool ConsumeDisplayChange();
 
+        /// Consumes coalesced OS preference notifications after window-message dispatch.
+        bool ConsumeUiPreferencesChange();
+
         /// Records activity now regardless of any message.
         void MarkActivity();
 
@@ -29,6 +32,9 @@ namespace helengine::windows {
     private:
         /// Defers display geometry updates until the application finishes dispatching window messages.
         bool DisplayChangePending = false;
+
+        /// Keeps settings/theme notifications separate from monitor geometry and pointer activity.
+        bool UiPreferencesChangePending = false;
 
         /// Stores the time of the most recent recorded activity.
         std::chrono::steady_clock::time_point LastActivity;

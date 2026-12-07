@@ -16,6 +16,8 @@ namespace helengine::windows {
         UINT GetSampleCount() const;
         /// Unbinds completed multisampled output rendering and resolves all premultiplied color/alpha channels before sampling or presentation.
         void Resolve(ID3D11DeviceContext* context);
+        /// Copies the optional diagnostic offscreen result to the swapchain after GPU render timing has ended.
+        void PublishProfileOutput(ID3D11DeviceContext* context);
     private:
         /// Fails unsupported color or depth sampling explicitly instead of changing requested output quality.
         void RequireMultisampleSupport(DXGI_FORMAT format);
@@ -25,6 +27,8 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<ID3D11Device> Device;
         /// Retains the single-sample destination until the owner releases attachments before resize.
         Microsoft::WRL::ComPtr<ID3D11Texture2D> Destination;
+        /// Owns a same-format diagnostic resolve target only when explicitly profiling outside swapchain availability waits.
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> ProfileColor;
         /// Owns separate color storage only when rendering more than one sample.
         Microsoft::WRL::ComPtr<ID3D11Texture2D> MultisampledColor;
         /// Owns the selected renderable color view.

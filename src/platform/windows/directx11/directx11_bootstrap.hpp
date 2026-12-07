@@ -3,18 +3,46 @@
 #include <Windows.h>
 #include <d3d11.h>
 #include <dcomp.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <wrl/client.h>
 #include <memory>
 #include "platform/windows/directx11/directx11_output_color_state.hpp"
 
 namespace helengine::windows {
     class DirectX11OutputAttachments;
+    class DirectX11Dlss;
+    class DirectX11TemporalRenderState;
     /// Owns the first DirectX11 device, context, swap chain, and back-buffer render target. In the default mode the
     /// swap chain is bound to the window with CreateSwapChainForHwnd; in the opt-in overlay mode it is a premultiplied
     /// composition swap chain that DirectComposition shows on the window.
     class DirectX11Bootstrap {
     public:
+        /// Provides the one-device optional DLSS runtime shared by all output windows.
+        DirectX11Dlss& GetDlss();
+        /// Returns the shared logical frame token index, independent from per-window Presents.
+        uint32_t GetDlssFrameIndex() const;
+        /// Returns the shared configured reconstruction mode.
+        int GetDlssMode() const;
+        /// Returns the bounded current internal/output ratio.
+        double GetDynamicResolutionScale() const;
+        /// Reports measured shared GPU rendering duration excluding Present/VSync waits.
+        double GetGpuRenderMilliseconds() const;
+        /// Returns the most recently completed GPU sample without UI smoothing or synchronization.
+        double GetLatestGpuRenderMilliseconds() const;
+        /// Applies shared reconstruction and GPU-budget policy from the application settings.
+        void ConfigureDlss(int mode, bool dynamicResolution, double budgetMilliseconds);
+        /// Registers one live camera's actual SDK bounds, intersecting them across shared outputs.
+        void RegisterDlssScaleBounds(uint32_t camera, double minimum, double maximum, double optimal);
+        /// Removes a destroyed camera's bounds without retaining a stale identity.
+        void RemoveDlssScaleBounds(uint32_t camera);
+        /// Starts GPU timing and the SDK token for one logical application frame.
+        void BeginTemporalFrame();
+        /// Starts one output draw interval after the previous Present.
+        void BeginGpuRenderSegment();
+        /// Ends one output draw interval before Present can wait on VSync.
+        void EndGpuRenderSegment();
+        /// Completes all output timing segments without blocking for query results.
+        void EndTemporalFrame();
         /// Creates the DirectX11 bootstrap for one native window.
         /// <param name="windowHandle">Window the swap chain presents to.</param>
         /// <param name="width">Initial back-buffer width in pixels.</param>
@@ -40,6 +68,9 @@ namespace helengine::windows {
 
         /// Gets the swap chain bound to the native window.
         IDXGISwapChain1* GetSwapChain() const;
+
+        /// Returns tearing only when the actual flip swapchain was created with verified support.
+        UINT GetImmediatePresentFlags() const { return SwapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING ? DXGI_PRESENT_ALLOW_TEARING : 0; }
 
         /// Gets the back-buffer render target view.
         ID3D11RenderTargetView* GetRenderTargetView() const;
@@ -81,6 +112,12 @@ namespace helengine::windows {
         /// Creates the DXGI swap chain for the current native window: the composition swap chain in overlay mode,
         /// otherwise the window swap chain with exactly the calls the player has always made.
         void CreateSwapChain();
+
+        /// Queries optional DXGI tearing support and records flags retained across buffer resize.
+        void ConfigureTearing(IDXGIFactory2* factory, DXGI_SWAP_CHAIN_DESC1& description);
+
+        /// Stores flags of the current swapchain, including optional tearing support.
+        UINT SwapChainFlags = 0;
 
         /// Creates a two-buffer flip-sequential composition swapchain, opaque for desktop and premultiplied for overlay, and shows it
         /// on the window through a DirectComposition device, a topmost target, one visual, SetContent, SetRoot and
@@ -139,6 +176,9 @@ namespace helengine::windows {
         /// Stores the Direct3D 11 immediate context.
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> DeviceContext;
 
+        /// Keeps the SDK module alive until proxy members unwind, including interrupted construction.
+        std::shared_ptr<DirectX11TemporalRenderState> Temporal;
+
         /// Stores the created swap chain.
         Microsoft::WRL::ComPtr<IDXGISwapChain1> SwapChain;
 
@@ -155,5 +195,6 @@ namespace helengine::windows {
 
         /// Stores the root visual whose content is the swap chain in overlay mode; null otherwise. Released first.
         Microsoft::WRL::ComPtr<IDCompositionVisual> CompositionVisual;
+
     };
 }

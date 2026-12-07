@@ -1,3 +1,4 @@
+#include "platform/windows/win32/win32_debug_rest.hpp"
 #include "platform/windows/win32/win32_input_bridge.hpp"
 
 #include <array>
@@ -233,6 +234,12 @@ namespace helengine::windows {
 
     /// Reads the current mouse state from Win32 cursor APIs.
     MouseState Win32InputBackend::CaptureMouseState() {
+        int x, y; bool down;
+        if (Win32DebugRest::Pointer(x, y, down)) {
+            State.set_X(x); State.set_Y(y);
+            State.set_LeftButton(ToButtonState(down ? 1u : 0u, 1u));
+            return State;
+        }
         if (Window == nullptr || Window->GetHandle() == nullptr) {
             return State;
         }

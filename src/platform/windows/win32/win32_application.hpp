@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include "platform/windows/win32/win32_binary_stdio.hpp"
 
 #include <array>
 #include <chrono>
@@ -39,6 +40,7 @@ namespace helengine::windows {
     class DirectX11HostFingerprint;
     class DirectX11Presenter;
     class Win32ActivityTracker;
+    class Win32ApplicationServices;
     class Win32AudioBackend;
     class Win32IdleFramePacer;
     class Win32InputBackend;
@@ -54,6 +56,10 @@ namespace helengine::windows {
         /// Retains the user-authored catalog until the borrowing core is disposed.
         std::unique_ptr<::PlatformSettingsConfiguration> RuntimeSettings;
 #endif
+#if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+        /// Owns platform backends after Core disposal and before renderer/window destruction.
+        std::unique_ptr<Win32ApplicationServices> ApplicationServices;
+#endif
     public:
         /// Creates the application runner with no initialized native resources.
         Win32Application();
@@ -65,6 +71,8 @@ namespace helengine::windows {
         int Run();
 
     private:
+        /// Keeps binary stdout independent of diagnostic output for inherited stdio sessions.
+        Win32BinaryStdio BinaryStdio;
         /// Creates the main native window for the player host.
         void CreateMainWindow();
 
@@ -81,7 +89,7 @@ namespace helengine::windows {
         void ConfigureDesktopMonitors(const Win32WindowModeSettings& windowModeSettings);
 
         /// Updates the shared core once, then draws and presents every live view.
-        void RenderMultiWindowFrame();
+        void RenderMultiWindowFrame(bool immediateFrame);
 
         /// Logs first-frame boundaries for every output without changing presentation or input policy.
         void TraceFirstMultiWindowFrame(const char* stage,const char* tag) const;

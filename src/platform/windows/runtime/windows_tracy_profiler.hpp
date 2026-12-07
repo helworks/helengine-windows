@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include <string>
 
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
 class IRuntimeCpuProfileSink;
@@ -39,16 +40,26 @@ namespace helengine::windows {
 #include <tracy/Tracy.hpp>
 #include <tracy/TracyD3D11.hpp>
 
+#define HELENGINE_TRACY_DETAIL_CPU(name) \
+    const std::string heDetailName = ::helengine::windows::IsWindowsTracyRenderDetailEnabled() ? (name) : std::string(); \
+    ZoneTransientN(heDetailCpu, heDetailName.c_str(), !heDetailName.empty())
+#define HELENGINE_TRACY_DETAIL_GPU(name) \
+    HELENGINE_TRACY_DETAIL_CPU(name); \
+    tracy::D3D11ZoneScope heDetailGpu{::helengine::windows::GetWindowsTracyProfilerGpuContext(), TracyLine, TracyFile, strlen(TracyFile), TracyFunction, strlen(TracyFunction), heDetailName.c_str(), heDetailName.size(), !heDetailName.empty()}
 #define HELENGINE_TRACY_ZONE_N(name) ZoneScopedN(name)
 #define HELENGINE_TRACY_GPU_ZONE_N(name) TracyD3D11Zone(::helengine::windows::GetWindowsTracyProfilerGpuContext(), name)
 #define HELENGINE_TRACY_PLOT(name, value) ::helengine::windows::EmitWindowsTracyProfilerPlot(name, value)
 
 namespace helengine::windows {
+    /// Enables expensive per-operation metadata only for an explicitly requested, connected capture.
+    bool IsWindowsTracyRenderDetailEnabled();
     /// Returns the initialized Direct3D profiler context used by GPU zone macros.
     /// <returns>Profiler-owned Tracy Direct3D context, or null until initialization completes.</returns>
     TracyD3D11Ctx GetWindowsTracyProfilerGpuContext();
 }
 #else
+#define HELENGINE_TRACY_DETAIL_CPU(name)
+#define HELENGINE_TRACY_DETAIL_GPU(name)
 #define HELENGINE_TRACY_ZONE_N(name)
 #define HELENGINE_TRACY_GPU_ZONE_N(name)
 #define HELENGINE_TRACY_PLOT(name, value)

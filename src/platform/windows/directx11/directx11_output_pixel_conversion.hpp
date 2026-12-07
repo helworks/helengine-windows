@@ -34,7 +34,7 @@ namespace helengine::windows {
         /// Copies SDR bytes unchanged; exports premultiplied linear scRGB by unpremultiplying, dividing by the current
         /// SDR-white scale (80 nits per scRGB unit), clamping SDR gamut/range, sRGB encoding, and premultiplying again.
         /// Clamping deliberately maps the OS reference white to SDR white and bounds brighter HDR highlights for BMP.
-        static void ConvertRowToSdrBgra(const void* source, std::uint8_t* destination, std::size_t width, DXGI_FORMAT format, float sdrWhiteScale) {
+        static void ConvertRowToSdrBgra(const void* source, std::uint8_t* destination, std::size_t width, DXGI_FORMAT format, float sdrWhiteScale, bool opaqueOutput = false) {
             GetPixelByteCount(format);
             if (!source || !destination) { throw std::invalid_argument("Output conversion requires source and destination rows."); }
             if (format == DXGI_FORMAT_B8G8R8A8_UNORM) {
@@ -48,7 +48,8 @@ namespace helengine::windows {
             for (std::size_t index = 0; index < width; index++) {
                 std::array<std::uint16_t, 4> half {};
                 std::memcpy(half.data(), bytes + index * 8, 8);
-                double alpha = ClampUnit(DirectX::PackedVector::XMConvertHalfToFloat(half[3]));
+                // An opaque swap chain ignores stored alpha, including zero in scene pixels.
+                double alpha = opaqueOutput ? 1.0 : ClampUnit(DirectX::PackedVector::XMConvertHalfToFloat(half[3]));
                 destination[index * 4 + 3] = Quantize(alpha);
                 for (std::size_t channel = 0; channel < 3; channel++) {
                     double linear = DirectX::PackedVector::XMConvertHalfToFloat(half[channel]);

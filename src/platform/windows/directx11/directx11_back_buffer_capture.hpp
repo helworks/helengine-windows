@@ -3,12 +3,13 @@
 #include <Windows.h>
 
 #include <string>
+#include <vector>
+#include <cstdint>
 
 namespace helengine::windows {
     class DirectX11Bootstrap;
 
-    /// Copies the current swap-chain back buffer to CPU memory and saves it as a BMP. Only constructed when the player
-    /// was started with --capture, and only used on the final requested frame before it is presented.
+    /// Reads the resolved primary swap-chain output on demand for CLI and debug-session captures.
     class DirectX11BackBufferCapture {
     public:
         /// Creates a capture helper bound to the bootstrap that owns the device, context and swap chain.
@@ -18,6 +19,9 @@ namespace helengine::windows {
         /// BGRA8 is copied unchanged; RGBA16F scRGB is normalized to current SDR white, clamped, sRGB encoded and
         /// premultiplied again while preserving alpha. Throws on failed DirectX calls, unsupported formats or invalid pixels.
         void CaptureToBmp(const std::wstring& path);
+
+        /// Returns tightly packed top-down SDR pixels and their actual staging dimensions.
+        std::vector<uint8_t> ReadBgra(int& width, int& height);
 
     private:
         /// Throws std::runtime_error carrying the operation name and the failing HRESULT in hexadecimal.

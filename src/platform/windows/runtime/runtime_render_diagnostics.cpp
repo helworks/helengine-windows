@@ -1,5 +1,8 @@
 #include "platform/windows/runtime/runtime_render_diagnostics.hpp"
+#include "platform/windows/runtime/windows_tracy_profiler.hpp"
 
+#include <cstdlib>
+#include <stdexcept>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -36,6 +39,7 @@ namespace helengine::windows {
 
         /// Appends one structured line to the per-run diagnostics log when initialization succeeded.
         void AppendLine(const std::string& line) {
+            HELENGINE_TRACY_ZONE_N("Diagnostics.AppendLine");
             if (!DiagnosticsInitialized) {
                 return;
             }
@@ -49,10 +53,19 @@ namespace helengine::windows {
         }
     }
 
-    /// Initializes one per-run diagnostics log beside the packaged executable.
+    /// Opens the resource log only when HELENGINE_RESOURCE_DIAGNOSTICS=1; normal launches perform no diagnostic file IO.
     void RuntimeRenderDiagnostics::Initialize(const std::filesystem::path& applicationDirectoryPath) {
         DiagnosticsInitialized = false;
         AssetBuildCounts.clear();
+
+        DiagnosticsLogPath.clear();
+        const char* enabled = std::getenv("HELENGINE_RESOURCE_DIAGNOSTICS");
+        if (enabled == nullptr || std::string(enabled) == "0") {
+            return;
+        }
+        if (std::string(enabled) != "1") {
+            throw std::invalid_argument("HELENGINE_RESOURCE_DIAGNOSTICS must be 0 or 1.");
+        }
 
         DiagnosticsLogPath = applicationDirectoryPath / "helengine_windows.diagnostics.log";
         std::filesystem::create_directories(DiagnosticsLogPath.parent_path());

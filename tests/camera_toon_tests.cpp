@@ -1,3 +1,4 @@
+#include "platform/windows/directx11/directx11_static_batch_queue.hpp"
 #include "platform/windows/win32/win32_camera_toon_pass.hpp"
 #include "camera_toon_radio_fixture.hpp"
 #include "platform/windows/win32/win32_camera_toon_effects_configuration.hpp"
@@ -52,9 +53,9 @@ namespace helengine::windows {
         static constexpr UINT DestinationHeight = 80;
 
     public:
-        /// Builds an actual hardware device and the fixed standard-material fixture bindings.
-        explicit CameraToonTests(const std::string& outputPath = "") : OutputPath(outputPath) {
-            Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        /// Builds the requested offscreen D3D11 device and the fixed standard-material fixture bindings.
+        explicit CameraToonTests(const std::string& outputPath = "", D3D_DRIVER_TYPE driver = D3D_DRIVER_TYPE_HARDWARE) : OutputPath(outputPath) {
+            Check(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 nullptr, 0, D3D11_SDK_VERSION, &Device, nullptr, &Context), "Create toon test hardware device");
             Transforms = CreateBuffer(304); Lights = CreateBuffer(288); Base = CreateBuffer(16); Emission = CreateBuffer(16); Roughness = CreateBuffer(16);
             D3D11_SAMPLER_DESC sampler {};
@@ -69,6 +70,153 @@ namespace helengine::windows {
             raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE;
             raster.MultisampleEnable = TRUE; raster.DepthClipEnable = TRUE;
             Check(Device->CreateRasterizerState(&raster, &Rasterizer), "Create fixture rasterizer");
+        }
+
+        /// Verifies direct four-light shading against the existing path using only owned color/depth textures.
+        /// <summary>Verifies one real combined draw preserves two material colors and unchanged geometry reuses buffers.</summary>
+        void RunStaticBatch() {
+            auto source=std::make_shared<DirectX11StaticMeshSource>();
+            source->Vertices={{{-.3f,.5f,.5f},{0,0,1},{0,0}},{{.3f,.5f,.5f},{0,0,1},{1,0}},{{-.3f,-.5f,.5f},{0,0,1},{0,1}},{{.3f,-.5f,.5f},{0,0,1},{1,1}}};
+            source->Indices={0,1,2,2,1,3};
+            DirectX11StaticMeshItem left;left.Source=source;left.Count=6;left.Color={1,0,0,1};left.Part=1;
+            DirectX::XMStoreFloat4x4(&left.World,DirectX::XMMatrixTranslation(-.5f,0,0));
+            auto right=left;right.Color={0,1,0,1};right.Part=2;DirectX::XMStoreFloat4x4(&right.World,DirectX::XMMatrixTranslation(.5f,0,0));
+            std::vector<DirectX11StaticMeshItem> items{left,right};DirectX11StaticMeshBatch batch;batch.Update(Device.Get(),items);
+            Require(batch.IndexCount==12,"Static batch did not merge both source index ranges.");
+            auto* original=batch.Vertices.Get();batch.Update(Device.Get(),items);
+            Require(batch.Rebuilds==1 && original==batch.Vertices.Get(),"Unchanged static geometry was reuploaded.");
+            std::vector<DirectX11StaticMeshBatch::Vertex> merged;std::vector<uint32_t> indices;
+            DirectX11StaticMeshBatch::Merge(items,merged,indices);
+            Require(merged.size()==8 && indices[6]==4 && merged[0].Color.x==1 && merged[4].Color.y==1,"Static index rebasing or vertex colors changed.");
+            auto transformed=left;DirectX::XMStoreFloat4x4(&transformed.World,DirectX::XMMatrixScaling(2,1,.5f));
+            DirectX11StaticMeshBatch::Merge({transformed},merged,indices);
+            Require(std::abs(merged[0].Geometry.Normal.z-2)<.00001f,"Static normals did not use inverse-transpose transforms.");
+            auto changed=items;changed[0].World._41-=.01f;batch.Update(Device.Get(),changed);Require(batch.Rebuilds==2,"Changed transform did not invalidate static geometry.");
+            changed=items;changed[0].Color.z=.2f;batch.Update(Device.Get(),changed);Require(batch.Rebuilds==3,"Changed color did not invalidate static geometry.");
+            batch.Update(Device.Get(),items);
+            Win32CameraToonPass pass(Device.Get(),0,0,7);WaitForShaders(pass);
+            CameraToonEffectsConfiguration effects;effects.SimpleForward=true;effects.ToneMappingEnabled=false;pass.ConfigureEffects(effects);
+            D3D11_TEXTURE2D_DESC desc{};desc.Width=DestinationWidth;desc.Height=DestinationHeight;desc.MipLevels=1;desc.ArraySize=1;desc.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth;
+            Check(Device->CreateTexture2D(&desc,nullptr,&texture),"Create static batch depth");Check(Device->CreateDepthStencilView(texture.Get(),nullptr,&depth),"Create static batch DSV");
+            const D3D11_VIEWPORT viewport{0,0,float(DestinationWidth),float(DestinationHeight),0,1};auto destination=CreateDestination();
+            PrepareMaterial(false,1,0,true);pass.BeginForward(Context.Get(),destination.Get(),depth.Get(),viewport,false);
+            pass.BindGeometry(Context.Get(),0,0,false,false,0);pass.BindStaticBatchVertex(Context.Get());
+            ID3D11Buffer* vb=batch.Vertices.Get();UINT stride=sizeof(DirectX11StaticMeshBatch::Vertex),offset=0;
+            Context->IASetVertexBuffers(0,1,&vb,&stride,&offset);Context->IASetIndexBuffer(batch.Indices.Get(),DXGI_FORMAT_R32_UINT,0);
+            Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);Context->DrawIndexed(batch.IndexCount,0,0);
+            pass.EndForward(Context.Get());Readback(destination.Get());
+            const auto red=(40*DestinationWidth+24)*4,green=(40*DestinationWidth+72)*4;
+            Require(Pixels[red]>200 && Pixels[red+1]<5 && Pixels[green]<5 && Pixels[green+1]>200,"One static batch draw failed to preserve independent material colors.");
+            std::vector<DirectX11StaticMeshItem> many(400,left);DirectX11StaticMeshBatch large;large.Update(Device.Get(),many);
+            Require(large.IndexCount==2400 && large.Items.size()==400,"Four hundred static sources did not combine into one indexed buffer pair.");
+            DirectX11StaticBatchQueue queue;queue.Begin();queue.Add("shared",left);queue.Add("shared",right);
+            Require(queue.Pending.size()==1 && queue.Pending[0]->Pending.size()==2,"Compatible sources did not form one batch.");
+            queue.Barrier();queue.Add("shared",left);Require(queue.Groups.size()==2,"Ordering barrier merged separate runs.");
+            queue.End();queue.Begin();queue.End();Require(queue.Groups.empty(),"Disappeared static groups retained resources.");
+            std::cout<<"PASS static mesh merge, colors in one DrawIndexed, normal transforms, cache invalidation and ordering barriers\n";
+        }
+        /// <summary>Compares the direct forward shader with the existing offscreen shading path.</summary>
+        void RunSimpleForward() {
+            Win32CameraToonPass baseline(Device.Get(),0,0,7),direct(Device.Get(),0,0,7);
+            WaitForShaders(baseline);WaitForShaders(direct);
+            CameraToonEffectsConfiguration effects;effects.SimpleForward=true;effects.ToneMappingEnabled=true;
+            direct.ConfigureEffects(effects);effects.SimpleForward=false;baseline.ConfigureEffects(effects);
+            D3D11_TEXTURE2D_DESC desc{};desc.Width=DestinationWidth;desc.Height=DestinationHeight;desc.MipLevels=1;desc.ArraySize=1;
+            desc.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth;
+            Check(Device->CreateTexture2D(&desc,nullptr,&texture),"Create direct fixture depth");
+            Check(Device->CreateDepthStencilView(texture.Get(),nullptr,&depth),"Create direct fixture DSV");
+            const D3D11_VIEWPORT viewport{7,9,64,48,0,1};
+            for(int count=0;count<=4;++count) {
+                PrepareMaterial(false,1,0,true);
+                std::array<float,72> lights{};lights[0]=lights[1]=lights[2]=0.03f;lights[4]=static_cast<float>(count);
+                for(int light=0;light<count;++light) {lights[8+16*light]=0.12f;lights[9+16*light]=0.09f;lights[10+16*light]=0.06f;lights[14+16*light]=-1;}
+                Context->UpdateSubresource(Lights.Get(),0,nullptr,lights.data(),0,0);
+                auto expected=CreateDestination();baseline.Begin(Context.Get(),viewport,1);
+                DrawRectangle(baseline,-0.75f,0.75f,0.75f,-0.75f);baseline.Composite(Context.Get(),expected.Get(),nullptr,viewport);Readback(expected.Get());
+                const auto reference=Pixels;
+                PrepareMaterial(false,1,0,true);Context->UpdateSubresource(Lights.Get(),0,nullptr,lights.data(),0,0);
+                auto actual=CreateDestination();direct.BeginForward(Context.Get(),actual.Get(),depth.Get(),viewport,false);
+                ID3D11RenderTargetView* targets[8]{};Context->OMGetRenderTargets(8,targets,nullptr);
+                for(UINT i=0;i<8;++i) {Require(i==0 ? targets[i]==actual.Get() : targets[i]==nullptr,"Direct toon bound an auxiliary color target.");if(targets[i])targets[i]->Release();}
+                Require(direct.GetDepthTarget()==nullptr,"Direct toon allocated intermediate attachments.");
+                DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f);direct.EndForward(Context.Get());Readback(actual.Get());
+                for(std::size_t i=0;i<Pixels.size();++i) Require(std::abs(int(Pixels[i])-int(reference[i]))<=1,"Direct four-light output differs from the original lighting/display transform.");
+            }
+            // Resin uses the same color-only pass and must not leak into the next ordinary material.
+            std::vector<unsigned char> matte;
+            int resinMaterial=0;
+            for(int step=0;step<3;++step) {
+                PrepareMaterial(false,1,0,true);
+                direct.ConfigureMaterialEffects(&resinMaterial,0,0,false,true,0,0,false,step==1?1.0f:0.0f);
+                auto target=CreateDestination();direct.BeginForward(Context.Get(),target.Get(),depth.Get(),viewport,false);
+                DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f,0,1,0.5f,0,0,&resinMaterial);
+                direct.EndForward(Context.Get());Readback(target.Get());
+                Require(Pixels[(33*DestinationWidth+39)*4+3]==255,"Resin changed opaque coverage.");
+                Require(direct.GetDepthTarget()==nullptr,"Resin allocated intermediate attachments.");
+                if(step==0) matte=Pixels;
+                if(step==1) Require(Pixels!=matte,"Resin coating did not change the rendered pigment.");
+                if(step==2) Require(Pixels==matte,"Disabling resin retained coating on an ordinary material.");
+            }
+            // Resin preserves fractional coverage and blends with the actual destination beneath it.
+            PrepareMaterial(false,1,0,true);
+            Win32MaterialOutputState resinOutput;resinOutput.Initialize(Device.Get());
+            const float resinTint[]={0.12f,0.05f,0.3f,0.48f};
+            Context->UpdateSubresource(Base.Get(),0,nullptr,resinTint,0,0);
+            direct.ConfigureMaterialEffects(&resinMaterial,0,0,false,false,0,0,false,1);
+            auto translucent=CreateDestination(1,DXGI_FORMAT_R16G16B16A16_FLOAT);
+            direct.BeginForward(Context.Get(),translucent.Get(),depth.Get(),viewport,true);
+            resinOutput.Bind(Context.Get(),true,true,false,true,false);
+            DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f,0,1,0.5f,0,0,&resinMaterial);
+            direct.EndForward(Context.Get());
+            const auto clearResult=ReadHdrPixel(translucent.Get(),39,33);
+            Require(clearResult[3]>=0.47f && clearResult[3]<0.9f,"Resin did not preserve translucent coverage.");
+            auto blueBehind=CreateDestination(1,DXGI_FORMAT_R16G16B16A16_FLOAT);
+            const float blue[]={0,0,1,1};Context->ClearRenderTargetView(blueBehind.Get(),blue);
+            direct.BeginForward(Context.Get(),blueBehind.Get(),depth.Get(),viewport,true);
+            resinOutput.Bind(Context.Get(),true,true,false,true,false);
+            DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f,0,1,0.5f,0,0,&resinMaterial);
+            direct.EndForward(Context.Get());
+            const auto blueResult=ReadHdrPixel(blueBehind.Get(),39,33);
+            Require(blueResult[2]>clearResult[2]+0.1f && blueResult[3]>0.99f,"Resin blocked the background instead of blending over it.");
+            // The entire button lights uniformly: moving the old UV target must not move the illumination.
+            std::array<float,4> centeredLamp{};
+            for(int step=0;step<3;++step) {
+                PrepareMaterial(false,1,0,true);Context->UpdateSubresource(Base.Get(),0,nullptr,resinTint,0,0);
+                direct.ConfigureResinLamp(&resinMaterial,step==1?0.9f:0.5f,0.5f,step==2?0.0f:0.3f,2);
+                auto target=CreateDestination(1,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                direct.BeginForward(Context.Get(),target.Get(),depth.Get(),viewport,true);
+                resinOutput.Bind(Context.Get(),true,true,false,true,false);
+                DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f,0,1,0.5f,0,0,&resinMaterial);
+                direct.EndForward(Context.Get());const auto result=ReadHdrPixel(target.Get(),39,33);
+                if(step==0) {centeredLamp=result;Require(result[0]>clearResult[0]+0.005f,"Resin button did not illuminate.");}
+                else if(step==1) Require(std::abs(result[0]-centeredLamp[0])<0.003f,"Button illumination still follows the capsule position.");
+                else Require(result[0]<centeredLamp[0]-0.005f,"Resin button did not turn off.");
+                Require(std::abs(result[3]-clearResult[3])<0.003f,"Lamp changed the resin's transparency.");
+            }
+            for(float alpha : {0.5f,1.0f}) {
+                PrepareMaterial(false,1,0,true);const float tint[]={0.7f,0.3f,0.2f,alpha};
+                const float emission[]={2,1,0.5f,1};
+                Context->UpdateSubresource(Base.Get(),0,nullptr,tint,0,0);Context->UpdateSubresource(Emission.Get(),0,nullptr,emission,0,0);
+                auto expected=CreateDestination(1,DXGI_FORMAT_R16G16B16A16_FLOAT);baseline.Begin(Context.Get(),viewport,1);
+                DrawRectangle(baseline,-0.75f,0.75f,0.75f,-0.75f);baseline.Composite(Context.Get(),expected.Get(),nullptr,viewport);
+                auto reference=ReadHdrPixel(expected.Get(),39,33);
+                PrepareMaterial(false,1,0,true);Context->UpdateSubresource(Base.Get(),0,nullptr,tint,0,0);Context->UpdateSubresource(Emission.Get(),0,nullptr,emission,0,0);
+                auto actual=CreateDestination(1,DXGI_FORMAT_R16G16B16A16_FLOAT);direct.BeginForward(Context.Get(),actual.Get(),depth.Get(),viewport,true);
+                DrawRectangle(direct,-0.75f,0.75f,0.75f,-0.75f);direct.EndForward(Context.Get());
+                auto result=ReadHdrPixel(actual.Get(),39,33);
+                for(UINT channel=0;channel<4;++channel) Require(std::abs(reference[channel]-result[channel])<0.003f,"Direct HDR or authored alpha differs from existing display conversion.");
+            }
+            PrepareMaterial(false,1,0,true);auto masked=CreateDestination();direct.BeginForward(Context.Get(),masked.Get(),depth.Get(),viewport,false);
+            int mask=0;direct.ConfigureMaterialEffects(&mask,0,0,false,true,1,0,true);
+            DrawRectangle(direct,-1,1,1,-1,0,1,0.5f,0,0,&mask);direct.EndForward(Context.Get());Readback(masked.Get());
+            Require(Pixels[(33*DestinationWidth+39)*4+3]==0,"Outline-only geometry became visible in the direct path.");
+            direct.ConfigureOutputCrop(baseline,D3D11_RECT{7,33,71,57});
+            PrepareMaterial(false,1,0,true);auto cropped=CreateDestination();direct.BeginForward(Context.Get(),cropped.Get(),depth.Get(),viewport,false);
+            DrawRectangle(direct,-1,1,1,-1);direct.EndForward(Context.Get());Readback(cropped.Get());
+            Require(Pixels[(20*DestinationWidth+32)*4+3]==0 && Pixels[(40*DestinationWidth+32)*4+3]==255,"Direct crop did not preserve the split boundary.");
+            std::cout<<"PASS: direct toon matches zero-to-four lights, keeps crop, binds one color target and allocates no intermediate targets.\n";
         }
 
         /// Measures the exact camera pass initialization without creating a window, scene or presentation surface.
@@ -91,6 +239,52 @@ namespace helengine::windows {
             WaitForShaders(pass);
             std::cout << "Clock shaders became ready without blocking construction.\n";
             TestAsyncCompilation();
+        }
+
+        /// <summary>Checks native SDR bloom coverage against the scene-linear DLSS intermediate using the same actual display policy.</summary>
+        void RunTemporalColor() {TestHdrDisplayAndAlpha(1);TestHdrDisplayAndAlpha(4);std::cout << "PASS: scene-linear DLSS intermediate retains native SDR bloom alpha with authored exposure.\n";}
+        /// <summary>Checks world-space labels/icons against the actual shared geometry shader, including grayscale font coverage.</summary>
+        void RunUnlitWorldGeometry() {
+            for(UINT samples : {1u,4u}) for(bool fontCoverage : {false,true}) for(bool illuminated : {false,true}) {
+                Win32CameraToonPass pass(Device.Get(),4,2,3);WaitForShaders(pass);
+                CameraToonEffectsConfiguration effects;effects.AmbientOcclusionEnabled=true;effects.AmbientOcclusionStrength=1;
+                pass.ConfigureEffects(effects);PrepareMaterial(false,1,0,true);
+                std::array<float,76> transforms{};
+                for(UINT matrix=0;matrix<3;++matrix) for(UINT diagonal=0;diagonal<4;++diagonal) transforms[matrix*16+diagonal*5]=1;
+                transforms[50]=2;transforms[52]=1;transforms[53]=1;transforms[54]=1;transforms[55]=fontCoverage ? 3.0f:1.0f;
+                Context->UpdateSubresource(Transforms.Get(),0,nullptr,transforms.data(),0,0);
+                std::array<float,72> lights{};
+                if(illuminated) {lights[0]=7;lights[1]=3;lights[2]=5;lights[4]=1;lights[8]=20;lights[9]=10;lights[10]=30;lights[14]=-1;}
+                Context->UpdateSubresource(Lights.Get(),0,nullptr,lights.data(),0,0);
+                const float tint[]={0.8f,0.4f,0.2f,0.5f},emission[]={10,5,3,1};
+                Context->UpdateSubresource(Base.Get(),0,nullptr,tint,0,0);Context->UpdateSubresource(Emission.Get(),0,nullptr,emission,0,0);
+                const unsigned char texels[]={51,153,255,128,255,51,153,0};
+                D3D11_TEXTURE2D_DESC descriptor{};descriptor.Width=2;descriptor.Height=1;descriptor.MipLevels=1;descriptor.ArraySize=1;
+                descriptor.Format=DXGI_FORMAT_R8G8B8A8_UNORM;descriptor.SampleDesc.Count=1;descriptor.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA initial{texels,8,0};Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+                Check(Device->CreateTexture2D(&descriptor,&initial,&texture),"Create world-space coverage fixture");
+                Check(Device->CreateShaderResourceView(texture.Get(),nullptr,&view),"Create world-space coverage view");
+                auto* diffuse=view.Get();Context->PSSetShaderResources(0,1,&diffuse);
+                D3D11_VIEWPORT viewport{0,0,64,48,0,1};auto destination=CreateDestination();pass.Begin(Context.Get(),viewport,samples);
+                DrawRectangle(pass,-1,1,1,-1,0,1,0.5f,1,1);
+                std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>,8> targets;ID3D11RenderTargetView* rawTargets[8]{};
+                Context->OMGetRenderTargets(8,rawTargets,nullptr);
+                for(UINT target=0;target<8;++target) targets[target].Attach(rawTargets[target]);
+                const auto color=ReadHdrPixel(targets[0].Get(),16,24);
+                const float alpha=0.5f*128.0f/255.0f;
+                for(UINT channel=0;channel<3;++channel) {
+                    const float expected=tint[channel]*alpha*(fontCoverage ? 1.0f:texels[channel]/255.0f);
+                    Require(std::abs(color[channel]-expected)<0.001f,"Unlit world-space RGB changed with lighting/emission or sampled RGB font coverage.");
+                }
+                Require(std::abs(color[3]-alpha)<0.001f,"World-space texture alpha was not multiplied by authored tint opacity exactly once.");
+                for(UINT target : {3u,4u,5u,6u}) for(float value : ReadHdrPixel(targets[target].Get(),16,24))
+                    Require(value==0,"Unlit labels contributed bloom, AO normals or indirect radiance.");
+                for(float value : ReadHdrPixel(targets[0].Get(),48,24)) Require(value==0,"Zero font/icon coverage wrote visible geometry.");
+                pass.Composite(Context.Get(),destination.Get(),nullptr,viewport);Readback(destination.Get());
+                Require(std::abs(static_cast<int>(Pixels[(24*DestinationWidth+16)*4+3])-64)<=1,"World-space composition changed authored coverage alpha.");
+                std::cout << "Unlit world geometry " << samples << "x font=" << fontCoverage << " lights=" << illuminated << " passed.\n";
+            }
         }
 
         /// <summary>Runs only the normal-crease attachment regressions without a presentation surface.</summary>
@@ -232,6 +426,7 @@ namespace helengine::windows {
         /// Verifies settings, independent outlines, lighting, emission, depth, alpha, target resize and context restoration.
         void Run() {
             TestInvalidSettings();
+            RunUnlitWorldGeometry();
             RunDepthSobel();
             Win32CameraToonPass pass(Device.Get(), 3.0f, 1.0f, 3);
             WaitForShaders(pass);
@@ -609,7 +804,7 @@ namespace helengine::windows {
             pass.Composite(Context.Get(),destination.Get(),nullptr,viewport); Readback(destination.Get());
             Require(std::abs(static_cast<int>(Pixels[center+3])-89)<=1,"Tone mapping changed authored alpha.");
             Require(std::abs(static_cast<int>(Pixels[center])-static_cast<int>(std::round(high*0.35)))<=2,"Tone mapping was applied to premultiplied radiance without unpremultiplication.");
-            effects.BloomEnabled=true; effects.BloomStrength=1; effects.BloomThreshold=1; effects.BloomRadius=12; pass.ConfigureEffects(effects);
+            effects.BloomEnabled=true; effects.BloomStrength=1; effects.BloomThreshold=1; effects.BloomRadius=12;effects.SdrExposure=0.4f; pass.ConfigureEffects(effects);
             const float emission[] {4,2,1,1}; Context->UpdateSubresource(Emission.Get(),0,nullptr,emission,0,0);
             destination=CreateDestination(samples);
             pass.Begin(Context.Get(),viewport,samples); DrawRectangle(pass,-0.125f,0.125f,0.125f,-0.125f,0,1,0.5f,0,1);
@@ -619,6 +814,12 @@ namespace helengine::windows {
             for(UINT offset=0;offset<Pixels.size();offset+=4) {
                 Require(Pixels[offset]<=Pixels[offset+3] && Pixels[offset+1]<=Pixels[offset+3] && Pixels[offset+2]<=Pixels[offset+3],"HDR composite violated premultiplied-alpha bounds.");
             }
+            const float nativeBloomAlpha=Pixels[center+3]/255.0f;
+            auto linearDestination=CreateDestination(samples,DXGI_FORMAT_R16G16B16A16_FLOAT);
+            pass.Begin(Context.Get(),viewport,samples);DrawRectangle(pass,-0.125f,0.125f,0.125f,-0.125f,0,1,0.5f,0,1);
+            pass.Composite(Context.Get(),linearDestination.Get(),nullptr,viewport,false,true,false);
+            const auto linearBloom=ReadHdrPixel(linearDestination.Get(),7+32,9+24);
+            Require(std::abs(linearBloom[3]-nativeBloomAlpha)<0.006f,"Scene-linear DLSS input used HDR alpha policy for an SDR display.");
         }
         /// <summary>Requires contact visibility to attenuate diffuse indirect light while retaining direct sun and emission.</summary>
         void TestAoPreservesDirectAndEmission(UINT samples) {
@@ -1535,6 +1736,10 @@ namespace helengine::windows {
 /// Runs only synthetic hardware geometry; no user window, desktop surface or application is captured.
 int main(int argc, char** argv) {
     try {
+        if(argc==2 && std::string(argv[1])=="--static-batch") {helengine::windows::CameraToonTests tests("",D3D_DRIVER_TYPE_WARP);tests.RunStaticBatch();return 0;}
+        if(argc==2 && std::string(argv[1])=="--simple-forward") {helengine::windows::CameraToonTests tests("",D3D_DRIVER_TYPE_WARP);tests.RunSimpleForward();return 0;}
+        if(argc==2 && std::string(argv[1])=="--temporal-color") {helengine::windows::CameraToonTests tests("",D3D_DRIVER_TYPE_WARP);tests.RunTemporalColor();return 0;}
+        if(argc==2 && std::string(argv[1])=="--unlit-world-space") { helengine::windows::CameraToonTests tests("",D3D_DRIVER_TYPE_WARP);tests.RunUnlitWorldGeometry();return 0; }
         if(argc==2 && std::string(argv[1])=="--thin-surface") { helengine::windows::CameraToonTests tests;tests.RunThinSurface();return 0; }
         if(argc==2 && std::string(argv[1])=="--normal-layer") { helengine::windows::CameraToonTests tests;tests.RunNormalLayer();return 0; }
         if(argc==2 && (std::string(argv[1])=="--external-only" || std::string(argv[1])=="--depth-sobel")) { helengine::windows::CameraToonTests tests;tests.RunDepthSobel();return 0; }

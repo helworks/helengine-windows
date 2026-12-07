@@ -1,3 +1,4 @@
+#include <array>
 #pragma once
 
 #include <d3d11.h>
@@ -22,12 +23,21 @@ namespace helengine::windows {
 
         /// Polls compilation without waiting and creates device resources only after all shaders succeed.
         bool TryPrepare();
+        /// Binds only output color and depth for a camera that explicitly selects simple forward shading.
+        void BeginForward(ID3D11DeviceContext* context, ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth, const D3D11_VIEWPORT& viewport, bool hdr);
+        /// Restores display resources after direct geometry; no composition or intermediate targets are involved.
+        void EndForward(ID3D11DeviceContext* context);
+        /// Reports whether this camera bypasses all screen-space toon attachments.
+        bool IsSimpleForward() const { return Effects.SimpleForward; }
 
         /// Validates and replaces the camera's explicit outline and lighting settings.
         void Configure(float outsidePixels, float insidePixels, int bands);
 
         /// Replaces validated optional effects without altering the legacy outline configuration.
         void ConfigureEffects(const CameraToonEffectsConfiguration& configuration);
+        /// Copies presentation style while clipping only final output, preserving full projection and edge neighborhoods.
+        void ConfigureOutputCrop(const Win32CameraToonPass& source, const D3D11_RECT& rectangle);
+
 
         /// Composites only the exterior union silhouette in display-space accent RGB; bounds limit sampling work.
         void ConfigureSelection(float red, float green, float blue, float radius, float left, float top, float right, float bottom);
@@ -37,7 +47,9 @@ namespace helengine::windows {
         void SetEnvironment(ID3D11DeviceContext* context, uint32_t width, uint32_t height, const uint8_t* rgbaBytes, std::size_t byteCount);
 
         /// Registers exact material styling; outlineOnly selects the existing auxiliary contour mask without surface shading. Outline scale ranges from zero to four.
-        void ConfigureMaterialEffects(const void* material, float reflectivity, float bloomWeight, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false);
+        /// Updates normalized lamp center, brightness and face aspect on an existing resin material.
+        void ConfigureResinLamp(const void* material, float x, float y, float brightness, float aspect);
+        void ConfigureMaterialEffects(const void* material, float reflectivity, float bloomWeight, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false, float resinStrength = 0.0f);
 
         /// <summary>Binds capture-only shader parameters without allocating part identifiers or changing presentation/outline state.</summary>
         void BindCaptureGeometry(ID3D11DeviceContext* context,const void* material);
@@ -57,17 +69,50 @@ namespace helengine::windows {
         void BindLightmapGeometry(ID3D11DeviceContext* context,const void* material);
 #endif
         /// Recreates matching attachments on resize and binds cleared camera-local MRT geometry targets.
-        void Begin(ID3D11DeviceContext* context, const D3D11_VIEWPORT& viewport, UINT samples, float depthNear = 0, float depthFar = 1);
+        void Begin(ID3D11DeviceContext* context, const D3D11_VIEWPORT& viewport, UINT samples, float depthNear = 0, float depthFar = 1, bool nativeResolution = false, float pixelScale = 1.0f);
 
         /// Allocates one visible-part identity and selects ordinary shading or the surface-free contour-mask shader.
-        void BindGeometry(ID3D11DeviceContext* context, float reflectivity = 0.0f, float bloomWeight = 0.0f, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false, const void* owner=nullptr);
+        void BindGeometry(ID3D11DeviceContext* context, float reflectivity = 0.0f, float bloomWeight = 0.0f, bool pearlSurface = false, bool toonSurface = false, float outlineScale = 1.0f, float metallic = 0.0f, bool outlineOnly = false, const void* owner=nullptr, float resinStrength=0.0f, const float* resinLamp=nullptr);
 
         /// Resolves coverage and composites geometry into the original viewport; raw color skips effect prepasses before UI rendering.
-        void Composite(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination, ID3D11DepthStencilView* destinationDepth, const D3D11_VIEWPORT& viewport, bool rawColor = false);
+        void Composite(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination, ID3D11DepthStencilView* destinationDepth, const D3D11_VIEWPORT& viewport, bool rawColor = false, bool sceneLinear = false, bool presentationHdr = false);
 
+        /// <summary>Exposes native depth only for explicitly seeded native-resolution 3D geometry.</summary>
+        ID3D11DepthStencilView* GetDepthTarget() const { return DepthTarget.Get(); }
+        /// <summary>Exposes actual color-pass depth ownership so translucent surfaces retain their authored depth-write behavior.</summary>
+        ID3D11ShaderResourceView* GetDepthView() const { return DepthView.Get(); }
+        /// <summary>Shares the existing display LUT with reconstructed linear scene presentation.</summary>
+        ID3D11ShaderResourceView* GetDisplayLut() const { return AcesSdrView.Get(); }
+        /// <summary>Returns the camera's authored display settings without changing material eligibility.</summary>
+        const CameraToonEffectsConfiguration& GetEffects() const { return Effects; }
+
+        /// <summary>Switches only the vertex decoder to the world-space static batch ABI after ordinary material setup.</summary>
+        void BindStaticBatchVertex(ID3D11DeviceContext* context);
+        /// <summary>Returns exact style parameters used to partition compatible static material groups.</summary>
+        std::array<float,12> GetStaticBatchStyle(const void* material) const;
+        /// <summary>Returns the same stable contour owner used by individual geometry draws.</summary>
+        uint32_t GetStaticBatchPart(const void* owner);
     private:
+        /// <summary>Owns the vertex shader and layout for combined position/normal/UV/color/identity streams.</summary>
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> StaticBatchVertexShader;
+        /// <summary>Describes the extended static vertex ABI without changing ordinary mesh uploads.</summary>
+        Microsoft::WRL::ComPtr<ID3D11InputLayout> StaticBatchInputLayout;
+        /// Selects the single-color geometry shader only during a direct output pass.
+        bool ForwardActive = false;
+        /// Holds the direct shader which exports only SV_Target0.
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> ForwardPixelShader;
+        /// Preserves the caller's display LUT and sampler while direct geometry uses tone mapping.
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ForwardPreviousLut;
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> ForwardPreviousSampler;
         /// Stores display-space accent RGB and the nonzero selection-only radius in physical pixels.
         float SelectionColor[4] = {};
+        /// Restricts only final composition; geometry and Sobel still see the uninterrupted slab.
+        D3D11_RECT OutputCrop{};
+        /// Distinguishes ordinary scene cameras from explicitly cropped object views.
+        bool HasOutputCrop = false;
+        /// Uses the ordinary composition state with hardware rectangular clipping enabled.
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> CroppedCompositeRasterizer;
+
         /// Stores the selected object's projected bounds, including the dilation margin.
         float SelectionBounds[4] = {};
 
@@ -86,6 +131,14 @@ namespace helengine::windows {
 
         /// Retains scratch attachment ownership without duplicating viewport resources for sequential cameras.
         std::shared_ptr<Win32CameraToonTargets> SharedTargets;
+        /// <summary>Retains dynamic scene attachments independently from native 3D attachments.</summary>
+        std::shared_ptr<Win32CameraToonTargets> SceneTargets;
+        /// <summary>Retains native 3D attachments so alternating scene/native passes never reallocates them each frame.</summary>
+        std::shared_ptr<Win32CameraToonTargets> NativeTargets;
+        /// <summary>Preserves scene-linear radiance during the pre-DLSS effect composition.</summary>
+        bool SceneLinearOutput = false;
+        /// <summary>Converts authored physical output-pixel effect widths into the current internal raster scale.</summary>
+        float PixelScale = 1.0f;
         /// Records whether this pass currently reserves the shared attachment set.
         bool TargetsAcquired = false;
 
@@ -103,7 +156,7 @@ namespace helengine::windows {
         /// Selects linear scRGB only for the actual FP16 presentation destination of this composite.
         bool HdrOutput = false;
         /// Borrows exact material identities for the lifetime of this camera registration.
-        std::unordered_map<const void*,std::array<float,7>> MaterialEffects;
+        std::unordered_map<const void*,std::array<float,12>> MaterialEffects;
         /// Owns a mipmapped filtered approximation of the camera's environment.
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> EnvironmentView;
         /// Records the maximum explicit environment LOD for standard roughness filtering.
@@ -136,14 +189,6 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> BloomVerticalTarget;
         /// Samples the complete reduced glow during final premultiplied composition.
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> BloomVerticalView;
-        /// Marks thirty-two-pixel tiles containing any outlined geometry before full-resolution composition.
-        Microsoft::WRL::ComPtr<ID3D11PixelShader> OutlineTilePixelShader;
-        /// Reads exact four-sample contour ownership while constructing the coarse occupancy mask.
-        Microsoft::WRL::ComPtr<ID3D11PixelShader> OutlineTileMultisamplePixelShader;
-        /// Receives one occupancy value per thirty-two-by-thirty-two geometry tile.
-        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> OutlineTileTarget;
-        /// Rejects distant contour searches with nine bounded coarse texture reads per pixel.
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> OutlineTileView;
         /// <summary>Retains alpha-weighted diffuse indirect radiance independently of direct light and emission.</summary>
         Microsoft::WRL::ComPtr<ID3D11Texture2D> DiffuseIndirect;
         /// <summary>Provides single-sample diffuse indirect radiance for final composition.</summary>
@@ -186,6 +231,10 @@ namespace helengine::windows {
         float MaterialOutlineScale = 1.0f;
         /// Stores the current material conductor weight independently of global pearl and reflection settings.
         float MaterialMetallic = 0.0f;
+        /// Stores the current material's inexpensive opaque resin coating weight.
+        float MaterialResinStrength = 0.0f;
+        /// Stores the current material's lamp center, brightness and face aspect; zero aspect disables it.
+        std::array<float,4> MaterialResinLamp{};
         /// Skips tile generation and contour texture reads when this frame submitted no outlined material.
         bool OutlinedGeometrySubmitted = false;
         /// Skips the separate auxiliary contour pass unless explicit outline-only geometry was submitted.
@@ -198,10 +247,6 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<ID3D11PixelShader> AuxiliaryOutlinePixelShader;
         /// Composites transparent ink from exact four-sample identities.
         Microsoft::WRL::ComPtr<ID3D11PixelShader> AuxiliaryOutlineMultisamplePixelShader;
-        /// Builds sparse contour occupancy for single-sample transparent geometry.
-        Microsoft::WRL::ComPtr<ID3D11PixelShader> AuxiliaryTilePixelShader;
-        /// Builds sparse contour occupancy for four-sample transparent geometry.
-        Microsoft::WRL::ComPtr<ID3D11PixelShader> AuxiliaryTileMultisamplePixelShader;
         /// Bounds contour searches by the largest registered material width multiplier.
         float MaximumOutlineScale = 1.0f;
         /// Retains every additional shader resource slot touched by environment, glow and geometry.

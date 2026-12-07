@@ -1,3 +1,4 @@
+#include "platform/windows/win32/win32_activity_tracker.hpp"
 #include <stdexcept>
 #include <iostream>
 #include <string>
@@ -9,8 +10,23 @@ namespace helengine::windows {
     /// Exercises actual native configuration parsing without opening windows or graphics devices.
     class WindowConfigurationTests {
     public:
+        /// Verifies real notification coalescing without opening a window or changing system preferences.
+        static void TestPreferenceNotifications() {
+            Win32ActivityTracker tracker;
+            if (tracker.ConsumeUiPreferencesChange()) throw std::runtime_error("Idle tracker fabricated a settings event.");
+            tracker.ObserveMessage(WM_MOUSEMOVE);
+            tracker.ObserveMessage(WM_SIZE);
+            if (tracker.ConsumeUiPreferencesChange()) throw std::runtime_error("Ordinary input invalidated OS preferences.");
+            tracker.ObserveMessage(WM_SETTINGCHANGE);
+            tracker.ObserveMessage(WM_THEMECHANGED);
+            if (!tracker.ConsumeUiPreferencesChange() || tracker.ConsumeUiPreferencesChange()) throw std::runtime_error("Settings notifications were not coalesced.");
+            tracker.ObserveMessage(WM_THEMECHANGED);
+            tracker.ObserveMessage(WM_DPICHANGED);
+            if (!tracker.ConsumeDisplayChange() || !tracker.ConsumeUiPreferencesChange()) throw std::runtime_error("Display and preference notifications consumed each other.");
+        }
         /// Runs positive, malformed, duplicate and range-validation cases against the production parsers.
         static void Run() {
+            TestPreferenceNotifications();
             TestMultisampling();
             TestInputReplay();
             TestPeriodicCapture();

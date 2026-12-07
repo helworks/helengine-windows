@@ -5,6 +5,8 @@ namespace helengine::windows {
     struct CameraToonEffectsConfiguration {
         /// Enables lighting quantization and geometric contours while retaining independent effects.
         bool ToonEnabled = true;
+        /// Writes lit color directly to the output, without screen-space effect attachments.
+        bool SimpleForward = false;
         /// Permits explicitly registered materials to sample the camera's uploaded environment.
         bool ReflectionsEnabled = false;
         /// Scales reflected environment radiance from zero to one.

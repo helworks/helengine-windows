@@ -21,7 +21,14 @@ namespace helengine::windows {
             throw std::invalid_argument("Output destination must be a single-sample BGRA8 or RGBA16F render target with one mip and array slice.");
         }
         ColorFormat = description.Format;
-        ID3D11Texture2D* color = destination;
+        wchar_t profile[2]{};
+        if (GetEnvironmentVariableW(L"HELENGINE_PROFILE_OFFSCREEN_OUTPUT", profile, 2) == 1 && profile[0] == L'1') {
+            D3D11_TEXTURE2D_DESC offscreen = description;
+            offscreen.Usage = D3D11_USAGE_DEFAULT; offscreen.BindFlags = D3D11_BIND_RENDER_TARGET;
+            offscreen.CPUAccessFlags = 0; offscreen.MiscFlags = 0;
+            Check(device->CreateTexture2D(&offscreen, nullptr, &ProfileColor), "Create diagnostic offscreen output");
+        }
+        ID3D11Texture2D* color = ProfileColor ? ProfileColor.Get() : destination;
         if (SampleCount == 4) {
             RequireMultisampleSupport(description.Format);
             RequireMultisampleSupport(DXGI_FORMAT_D24_UNORM_S8_UINT);
@@ -55,8 +62,15 @@ namespace helengine::windows {
         if (owner.Get() != Device.Get()) { throw std::invalid_argument("Output resolve context belongs to another graphics device."); }
         if (SampleCount == 4) {
             context->OMSetRenderTargets(0,nullptr,nullptr);
-            context->ResolveSubresource(Destination.Get(),0,MultisampledColor.Get(),0,ColorFormat);
+            context->ResolveSubresource(ProfileColor ? ProfileColor.Get() : Destination.Get(),0,MultisampledColor.Get(),0,ColorFormat);
         }
+    }
+    /// Keeps swapchain ownership waits and final presentation copy outside the diagnostic rendering interval.
+    void DirectX11OutputAttachments::PublishProfileOutput(ID3D11DeviceContext* context) {
+        if (!ProfileColor) return;
+        if (!context) throw std::invalid_argument("Diagnostic output publication requires a graphics context.");
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        context->CopyResource(Destination.Get(), ProfileColor.Get());
     }
     /// Requires quality index zero to exist for both multisampled render-target formats.
     void DirectX11OutputAttachments::RequireMultisampleSupport(DXGI_FORMAT format) {

@@ -88,10 +88,6 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> GeometryPositionView;
         /// Samples resolved normals and per-material contour eligibility.
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> GeometryNormalView;
-        /// Receives one occupancy value per thirty-two-by-thirty-two geometry tile.
-        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> OutlineTileTarget;
-        /// Rejects distant contour searches with nine bounded coarse texture reads per pixel.
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> OutlineTileView;
         /// Tracks current attachment dimensions to replace resources only when required.
         UINT Width = 0;
         /// Tracks current attachment height independently from viewport screen position.

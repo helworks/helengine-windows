@@ -40,7 +40,7 @@ namespace helengine::windows {
     /// Writes structured Windows runtime diagnostics for scene transitions and asset builds.
     class RuntimeRenderDiagnostics {
     public:
-        /// Initializes one per-run diagnostics log beside the packaged executable.
+        /// Reads HELENGINE_RESOURCE_DIAGNOSTICS once: absent or 0 disables file IO; 1 explicitly enables the resource log.
         static void Initialize(const std::filesystem::path& applicationDirectoryPath);
 
         /// Resets process-local counters for one fresh runtime session.

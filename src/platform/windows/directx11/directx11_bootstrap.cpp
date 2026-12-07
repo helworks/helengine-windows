@@ -2,12 +2,14 @@
 #include "platform/windows/directx11/directx11_output_attachments.hpp"
 #include "platform/windows/directx11/directx11_debug_diagnostics.hpp"
 
+#include "platform/windows/directx11/directx11_temporal_render_state.hpp"
 #include <sstream>
 #include <stdexcept>
 #include <iostream>
 
 #include "platform/windows/directx11/directx11_hresult_formatter.hpp"
 #include "platform/windows/runtime/runtime_render_diagnostics.hpp"
+#include "platform/windows/runtime/windows_tracy_profiler.hpp"
 
 namespace helengine::windows {
     /// Creates the DirectX11 bootstrap for one native window.
@@ -23,18 +25,25 @@ namespace helengine::windows {
         , UseComposition(useComposition)
         , UseDesktop(useDesktop), SampleCount(sampleCount) {
         if (SampleCount != 1 && SampleCount != 4) { throw std::invalid_argument("Output sample count must be 1 or 4."); }
-        CreateDevice();
-        OutputColor=DirectX11OutputColorState::Query(WindowHandle,Device.Get(),SampleCount);
-        CreateSwapChain();
-        ConfigureOutputColorSpace();
-        CreateOutputAttachments();
-        WriteOutputColorDiagnostics();
+        Temporal=std::make_shared<DirectX11TemporalRenderState>();
+        try {
+            CreateDevice();
+            Temporal->AttachDevice(Device.Get(),DeviceContext.Get());
+            OutputColor=DirectX11OutputColorState::Query(WindowHandle,Device.Get(),SampleCount);
+            CreateSwapChain();
+            ConfigureOutputColorSpace();
+            CreateOutputAttachments();
+            WriteOutputColorDiagnostics();
+        } catch(...) {
+            Temporal->GetDlss().Shutdown();
+            throw;
+        }
     }
 
     /// Creates window-owned presentation resources on the existing shared DirectX11 device.
     DirectX11Bootstrap::DirectX11Bootstrap(HWND windowHandle, int width, int height, bool useComposition, DirectX11Bootstrap& sharedDevice, bool useDesktop, UINT sampleCount)
         : WindowHandle(windowHandle), Width(width), Height(height), UseComposition(useComposition), UseDesktop(useDesktop), SampleCount(sampleCount),
-          Device(sharedDevice.GetDevice()), DeviceContext(sharedDevice.GetDeviceContext()) {
+          Device(sharedDevice.GetDevice()), DeviceContext(sharedDevice.GetDeviceContext()), Temporal(sharedDevice.Temporal) {
         if (SampleCount != 1 && SampleCount != 4) { throw std::invalid_argument("Output sample count must be 1 or 4."); }
         if (windowHandle == nullptr || width <= 0 || height <= 0) {
             throw std::invalid_argument("A secondary swap chain requires a live window and positive client dimensions.");
@@ -46,8 +55,28 @@ namespace helengine::windows {
         WriteOutputColorDiagnostics();
     }
 
+    DirectX11Dlss& DirectX11Bootstrap::GetDlss() {return Temporal->GetDlss();}
+    uint32_t DirectX11Bootstrap::GetDlssFrameIndex() const {return Temporal->GetFrameIndex();}
+    int DirectX11Bootstrap::GetDlssMode() const {return Temporal->GetMode();}
+    double DirectX11Bootstrap::GetLatestGpuRenderMilliseconds() const {return Temporal->GetLatestGpuMilliseconds();}
+    double DirectX11Bootstrap::GetGpuRenderMilliseconds() const {return Temporal->GetGpuMilliseconds();}
+    double DirectX11Bootstrap::GetDynamicResolutionScale() const {return Temporal->GetScale();}
+    void DirectX11Bootstrap::ConfigureDlss(int mode,bool dynamicResolution,double budgetMilliseconds) {Temporal->Configure(mode,dynamicResolution,budgetMilliseconds);}
+    void DirectX11Bootstrap::RegisterDlssScaleBounds(uint32_t camera,double minimum,double maximum,double optimal) {Temporal->RegisterBounds(camera,minimum,maximum,optimal);}
+    void DirectX11Bootstrap::RemoveDlssScaleBounds(uint32_t camera) {Temporal->RemoveBounds(camera);}
+    void DirectX11Bootstrap::BeginTemporalFrame() {Temporal->BeginFrame();}
+    void DirectX11Bootstrap::BeginGpuRenderSegment() {Temporal->BeginSegment();}
+    void DirectX11Bootstrap::EndGpuRenderSegment() {Temporal->EndSegment(); HELENGINE_TRACY_ZONE_N("D3D11.ProfilePublish"); HELENGINE_TRACY_GPU_ZONE_N("D3D11.ProfilePublish"); OutputAttachments->PublishProfileOutput(DeviceContext.Get());}
+    void DirectX11Bootstrap::EndTemporalFrame() {Temporal->EndFrame();}
     /// Releases all DirectX11 resources.
-    DirectX11Bootstrap::~DirectX11Bootstrap() = default;
+    DirectX11Bootstrap::~DirectX11Bootstrap() {
+        // SDK shutdown precedes DXGI destruction; unloading its module follows the last proxy Release.
+        if(Temporal && Temporal.use_count()==1) Temporal->GetDlss().Shutdown();
+        if(CompositionVisual) CompositionVisual->SetContent(nullptr);
+        CompositionVisual.Reset();CompositionTarget.Reset();CompositionDevice.Reset();
+        OutputAttachments.reset();SwapChain.Reset();
+        Temporal.reset();
+    }
 
     /// Gets the Direct3D 11 device.
     ID3D11Device* DirectX11Bootstrap::GetDevice() const {
@@ -101,7 +130,7 @@ namespace helengine::windows {
                 static_cast<UINT>(width),
                 static_cast<UINT>(height),
                 DXGI_FORMAT_UNKNOWN,
-                0),
+                SwapChainFlags),
             "IDXGISwapChain1::ResizeBuffers failed for the HelEngine Windows host.");
 
         Width = width;
@@ -152,6 +181,7 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
         ThrowIfFailed(adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.GetAddressOf())), "IDXGIAdapter::GetParent for IDXGIFactory2 failed.");
 
+        if(Temporal->GetDlss().IsAvailable()) Temporal->GetDlss().UpgradeFactory(factory.GetAddressOf());
         DXGI_SWAP_CHAIN_DESC1 swapChainDescription {};
         swapChainDescription.Width = static_cast<UINT>(Width);
         swapChainDescription.Height = static_cast<UINT>(Height);
@@ -168,11 +198,13 @@ namespace helengine::windows {
             swapChainDescription.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         }
 
+        ConfigureTearing(factory.Get(), swapChainDescription);
         HRESULT createResult=factory->CreateSwapChainForHwnd(Device.Get(),WindowHandle,&swapChainDescription,nullptr,nullptr,SwapChain.GetAddressOf());
         if(createResult==DXGI_ERROR_UNSUPPORTED && OutputColor.Hdr) {
             OutputColor.Hdr=false;OutputColor.Reason="fp16_swapchain_unsupported";CreateSwapChain();return;
         }
         ThrowIfCompositionFailed(createResult,"IDXGIFactory2::CreateSwapChainForHwnd");
+        if(Temporal->GetDlss().IsAvailable()) Temporal->GetDlss().UpgradeSwapChain(SwapChain.GetAddressOf());
 
         ThrowIfFailed(factory->MakeWindowAssociation(WindowHandle, DXGI_MWA_NO_ALT_ENTER), "IDXGIFactory2::MakeWindowAssociation failed.");
     }
@@ -180,6 +212,20 @@ namespace helengine::windows {
     /// Creates a two-buffer flip-sequential composition swapchain, opaque for desktop and premultiplied for overlay, and shows it
     /// on the window through a DirectComposition device, a topmost target, one visual, SetContent, SetRoot and
     /// Commit. Throws std::runtime_error carrying the failing HRESULT in hexadecimal when any call fails.
+    void DirectX11Bootstrap::ConfigureTearing(IDXGIFactory2* factory, DXGI_SWAP_CHAIN_DESC1& description) {
+        SwapChainFlags = 0;
+        if (description.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && description.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) return;
+        Microsoft::WRL::ComPtr<IDXGIFactory5> modern;
+        HRESULT query = factory->QueryInterface(IID_PPV_ARGS(modern.GetAddressOf()));
+        if (query == E_NOINTERFACE) return;
+        ThrowIfFailed(query, "Query DXGI tearing factory failed.");
+        BOOL supported = FALSE;
+        ThrowIfFailed(modern->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported, sizeof(supported)), "Query DXGI tearing support failed.");
+        if (supported) SwapChainFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        description.Flags = SwapChainFlags;
+    }
+
+    /// Creates the premultiplied Glass or opaque desktop composition swapchain.
     void DirectX11Bootstrap::CreateCompositionSwapChain() {
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
         ThrowIfCompositionFailed(Device.As(&dxgiDevice), "ID3D11Device to IDXGIDevice query");
@@ -190,6 +236,7 @@ namespace helengine::windows {
         Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
         ThrowIfCompositionFailed(adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.GetAddressOf())), "IDXGIAdapter::GetParent for IDXGIFactory2");
 
+        if(Temporal->GetDlss().IsAvailable()) Temporal->GetDlss().UpgradeFactory(factory.GetAddressOf());
         DXGI_SWAP_CHAIN_DESC1 swapChainDescription {};
         swapChainDescription.Width = static_cast<UINT>(Width);
         swapChainDescription.Height = static_cast<UINT>(Height);
@@ -201,11 +248,13 @@ namespace helengine::windows {
         swapChainDescription.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         swapChainDescription.AlphaMode = UseDesktop ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
 
+        ConfigureTearing(factory.Get(), swapChainDescription);
         HRESULT createResult=factory->CreateSwapChainForComposition(Device.Get(),&swapChainDescription,nullptr,SwapChain.GetAddressOf());
         if(createResult==DXGI_ERROR_UNSUPPORTED && OutputColor.Hdr) {
             OutputColor.Hdr=false;OutputColor.Reason="fp16_swapchain_unsupported";CreateSwapChain();return;
         }
         ThrowIfCompositionFailed(createResult,"IDXGIFactory2::CreateSwapChainForComposition");
+        if(Temporal->GetDlss().IsAvailable()) Temporal->GetDlss().UpgradeSwapChain(SwapChain.GetAddressOf());
 
         // DXGI watches the window for Alt+Enter per factory and HWND, independently of how the swap chain presents;
         // the association keeps the player's opt-out of the DXGI fullscreen toggle in overlay mode too.
@@ -294,7 +343,7 @@ namespace helengine::windows {
         RuntimeRenderDiagnostics::WriteHostEvent("native-output",message.str());
     }
     /// Resolves color and alpha before any external consumer reads this output's single-sample destination.
-    void DirectX11Bootstrap::ResolveOutput() { OutputAttachments->Resolve(DeviceContext.Get()); }
+    void DirectX11Bootstrap::ResolveOutput() { HELENGINE_TRACY_ZONE_N("D3D11.ResolveOutput"); HELENGINE_TRACY_GPU_ZONE_N("D3D11.ResolveOutput"); OutputAttachments->Resolve(DeviceContext.Get()); }
     /// Throws when one native DirectX call fails.
     void DirectX11Bootstrap::ThrowIfFailed(HRESULT result, const char* message) {
         if (FAILED(result)) {

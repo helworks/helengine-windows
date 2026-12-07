@@ -70,15 +70,15 @@ namespace helengine::windows {
             VerifyDimensions(single, 9, 7, 1);
             VerifyDimensions(multi, 16, 16, 4);
             for (int iteration = 0; iteration < 3; iteration++) {
-                Begin(single, 9, 7); Draw(0.5f, 0.25f, 0, 0.5f, 0.2f, false, ~0u); single.Resolve(Context.Get());
+                Begin(single, 9, 7); Draw(0.5f, 0.25f, 0, 0.5f, 0.2f, false, ~0u); single.Resolve(Context.Get()); single.PublishProfileOutput(Context.Get());
                 AssertPixel(ReadPixels(singleDestination.Get()), 9, 4, 3, {0,64,128,128});
-                Begin(multi, 16, 16); Draw(0.5f, 0.25f, 0, 0.5f, 0.2f, false, 0x5); multi.Resolve(Context.Get());
+                Begin(multi, 16, 16); Draw(0.5f, 0.25f, 0, 0.5f, 0.2f, false, 0x5); multi.Resolve(Context.Get()); multi.PublishProfileOutput(Context.Get());
                 AssertPixel(ReadPixels(multiDestination.Get()), 16, 8, 8, {0,32,64,64});
             }
             Begin(multi, 16, 16);
-            Draw(1,0,0,1,0.2f,false,~0u); Draw(0,1,0,1,0.8f,false,~0u); multi.Resolve(Context.Get());
+            Draw(1,0,0,1,0.2f,false,~0u); Draw(0,1,0,1,0.8f,false,~0u); multi.Resolve(Context.Get()); multi.PublishProfileOutput(Context.Get());
             AssertPixel(ReadPixels(multiDestination.Get()),16,8,8,{0,0,255,255});
-            Begin(multi,16,16); Draw(1,1,1,1,0.2f,true,~0u); multi.Resolve(Context.Get());
+            Begin(multi,16,16); Draw(1,1,1,1,0.2f,true,~0u); multi.Resolve(Context.Get()); multi.PublishProfileOutput(Context.Get());
             auto pixels = ReadPixels(multiDestination.Get());
             bool partial = false;
             for (std::size_t index = 3; index < pixels.size(); index += 4) { partial |= pixels[index] > 0 && pixels[index] < 255; }
@@ -86,7 +86,7 @@ namespace helengine::windows {
             auto resizedDestination = CreateDestination(23, 11);
             DirectX11OutputAttachments resized(Device.Get(),resizedDestination.Get(),4);
             VerifyDimensions(resized,23,11,4);
-            Begin(resized,23,11); Draw(0,0,1,1,0.2f,false,~0u); resized.Resolve(Context.Get());
+            Begin(resized,23,11); Draw(0,0,1,1,0.2f,false,~0u); resized.Resolve(Context.Get()); resized.PublishProfileOutput(Context.Get());
             AssertPixel(ReadPixels(resizedDestination.Get()),23,11,5,{255,0,0,255});
             AssertPixel(ReadPixels(singleDestination.Get()),9,4,3,{0,64,128,128});
             std::cout << "PASS offscreen output attachments: 1x/4x, premultiplied alpha, coverage, depth, resize and shared context\n";
@@ -131,6 +131,8 @@ namespace helengine::windows {
             std::array<std::uint8_t, 4> transparent {};
             DirectX11OutputPixelConversion::ConvertRowToSdrBgra(transparentWithColor.data(), transparent.data(), 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 3);
             Require(transparent == std::array<std::uint8_t, 4>{}, "Zero-alpha export must not divide by zero or retain hidden color.");
+            DirectX11OutputPixelConversion::ConvertRowToSdrBgra(transparentWithColor.data(), transparent.data(), 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 3, true);
+            Require(transparent == std::array<std::uint8_t, 4>{255,255,255,255}, "Opaque scRGB must retain visible RGB when the swap chain ignores stored alpha.");
             bool whiteRejected = false;
             try { DirectX11OutputPixelConversion::ConvertRowToSdrBgra(transparentWithColor.data(), transparent.data(), 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 0); }
             catch (const std::invalid_argument&) { whiteRejected = true; }
@@ -146,12 +148,12 @@ namespace helengine::windows {
                 Begin(output, 13, 9);
                 Draw(6, 3, 1.5f, 0.5f, 0.2f, false, ~0u);
                 Draw(0, 0, 0, 1, 0.8f, false, ~0u);
-                output.Resolve(Context.Get());
+                output.Resolve(Context.Get()); output.PublishProfileOutput(Context.Get());
                 AssertHdrPixel(ReadPixels(destination.Get()), 13, 6, 4, {6, 3, 1.5f, 0.5f});
                 if (samples == 4) {
                     Begin(output, 13, 9);
                     Draw(6, 3, 1.5f, 0.5f, 0.2f, false, 0x5);
-                    output.Resolve(Context.Get());
+                    output.Resolve(Context.Get()); output.PublishProfileOutput(Context.Get());
                     AssertHdrPixel(ReadPixels(destination.Get()), 13, 6, 4, {3, 1.5f, 0.75f, 0.25f});
                 }
                 auto resizedDestination = CreateDestination(21, 5, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -159,7 +161,7 @@ namespace helengine::windows {
                 VerifyDimensions(resized, 21, 5, samples);
                 Begin(resized, 21, 5);
                 Draw(0, 0, 9, 1, 0.2f, false, ~0u);
-                resized.Resolve(Context.Get());
+                resized.Resolve(Context.Get()); resized.PublishProfileOutput(Context.Get());
                 AssertHdrPixel(ReadPixels(resizedDestination.Get()), 21, 10, 2, {0, 0, 9, 1});
                 AssertHdrPixel(ReadPixels(destination.Get()), 13, 6, 4, samples == 4
                     ? std::array<float, 4>{3, 1.5f, 0.75f, 0.25f} : std::array<float, 4>{6, 3, 1.5f, 0.5f});

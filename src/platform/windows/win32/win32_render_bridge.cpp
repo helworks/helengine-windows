@@ -1,6 +1,12 @@
 #include "platform/windows/win32/win32_render_bridge.hpp"
+#include "platform/windows/win32/win32_camera_temporal_pass.hpp"
+#include "platform/windows/directx11/directx11_material_texture_batch.hpp"
+#include "platform/windows/directx11/directx11_raw_texture_upload.hpp"
 
 #include <d3dcompiler.h>
+#if __has_include("ITextureReadbackOperation.hpp")
+#include "platform/windows/win32/win32_texture_readback.hpp"
+#endif
 #include "platform/windows/win32/win32_shadow_shader_source.hpp"
 #include "platform/windows/win32/win32_shadow_rasterizer_state.hpp"
 
@@ -8,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -21,6 +28,9 @@
 #include <vector>
 
 #include "MaterialLayoutBuilder.hpp"
+#if __has_include("PaintMaterialLayoutFactory.hpp")
+#include "PaintMaterialLayoutFactory.hpp"
+#endif
 #include "platform/windows/directx11/directx11_bootstrap.hpp"
 #include "platform/windows/directx11/directx11_output_color_shader.hpp"
 #include "platform/windows/win32/win32_ui_output_shader.hpp"
@@ -35,11 +45,15 @@
 #endif
 #include "CameraRenderSettings.hpp"
 #include "Entity.hpp"
+#if __has_include("TextMeshComponent.hpp")
+#include "TextMeshComponent.hpp"
+#endif
 #include "DirectionalLightComponent.hpp"
 #include "FontInfo.hpp"
 #if __has_include("FontAssetBinarySerializer.hpp")
 #include "FontAssetBinarySerializer.hpp"
 #endif
+#include "IUiEnvironmentBackend.hpp"
 #include "IRenderQueue2D.hpp"
 #include "IRenderQueue3D.hpp"
 #include "RenderList3D.hpp"
@@ -55,6 +69,8 @@
 #include "MaterialRenderState.hpp"
 #include "MaterialCullMode.hpp"
 #include "MaterialBlendMode.hpp"
+#include "MaterialTextureSampling.hpp"
+#include "RuntimeMaterialLightingModel.hpp"
 #include "MaterialLayoutBindings.hpp"
 #if __has_include("MaterialConstantBufferAsset.hpp")
 #include "MaterialConstantBufferAsset.hpp"
@@ -381,7 +397,6 @@ namespace helengine::windows {
         constexpr int32_t MaterialTextureUnifiedSlotShift = 100;
 
         /// Number of pixel-shader texture slots proactively cleared before each material rebind so stale resources do not bleed between materials.
-        constexpr UINT ClearedMaterialTextureSlotCount = 16;
 
         bool LoggedGeneratedCubeMeshData = false;
 
@@ -967,6 +982,9 @@ PSInput VSMain(VSInput input) {
         }
     }
 
+    /// <summary>Releases camera-owned temporal allocations after their complete backend type is available.</summary>
+    Win32RenderManager3D::~Win32RenderManager3D() = default;
+
     /// Creates the native renderer bridge for one DirectX11 bootstrap.
     Win32RenderManager3D::Win32RenderManager3D(DirectX11Bootstrap& bootstrap, Win32RenderManager2D& renderManager2D)
         : Bootstrap(bootstrap)
@@ -1324,6 +1342,7 @@ PSInput VSMain(VSInput input) {
 
     /// Builds a GPU-ready runtime model from raw mesh asset metadata.
     RuntimeModel* Win32RenderManager3D::BuildModelFromRaw(ModelAsset* data) {
+        HELENGINE_TRACY_ZONE_N("Resource.BuildModel");
         Win32RuntimeModel* runtimeModel = new Win32RuntimeModel();
         if (data != nullptr) {
 #ifdef HELENGINE_VOXEL_GI
@@ -1341,6 +1360,7 @@ PSInput VSMain(VSInput input) {
             delete submeshes;
 #endif
 
+            runtimeModel->StaticGeometry=std::make_shared<DirectX11StaticMeshSource>();
             const int32_t positionCount = data->Positions != nullptr ? data->Positions->Length : 0;
             const int32_t normalCount = data->Normals != nullptr ? data->Normals->Length : 0;
             const int32_t texCoordCount = data->TexCoords != nullptr ? data->TexCoords->Length : 0;
@@ -1378,6 +1398,12 @@ PSInput VSMain(VSInput input) {
                     };
                 }
 
+                auto& retained=*runtimeModel->StaticGeometry;
+                retained.Vertices.reserve(vertices.size());
+                for(const auto& vertex:vertices)retained.Vertices.push_back({vertex.Position,vertex.Normal,vertex.UV});
+                if(data->Indices32 && data->Indices32->Length>0)retained.Indices.assign(data->Indices32->Data,data->Indices32->Data+data->Indices32->Length);
+                else if(data->Indices16 && data->Indices16->Length>0)retained.Indices.assign(data->Indices16->Data,data->Indices16->Data+data->Indices16->Length);
+                else {retained.Indices.reserve(vertices.size());for(uint32_t i=0;i<vertices.size();++i)retained.Indices.push_back(i);}
                 D3D11_BUFFER_DESC vertexBufferDescription {};
                 vertexBufferDescription.ByteWidth = static_cast<UINT>(sizeof(Win32VertexPositionNormalUV) * vertices.size());
                 vertexBufferDescription.Usage = D3D11_USAGE_DEFAULT;
@@ -1486,6 +1512,71 @@ PSInput VSMain(VSInput input) {
         return runtimeModel;
     }
 
+#if __has_include("PaintMaterialLayoutFactory.hpp")
+    /// <summary>Registers the portable painted-paper contract using ordinary shader material binding and normal scene depth.</summary>
+    RuntimeMaterial* Win32RenderManager3D::CreatePaintingMaterial(std::span<const uint8_t> vertex,std::span<const uint8_t> pixel) {
+        if(vertex.empty()||pixel.empty()) throw std::invalid_argument("Painting material requires native shader bytecodes");
+        if(MaterialShaderResources.contains("helengine.painting.face")) throw std::logic_error("Painting root material already registered");
+        auto resource=std::make_unique<Win32ShaderResource>(); auto* device=Bootstrap.GetDevice();
+        ThrowIfFailed(device->CreateVertexShader(vertex.data(),vertex.size(),nullptr,&resource->VertexShader),"Create paper vertex shader");
+        ThrowIfFailed(device->CreatePixelShader(pixel.data(),pixel.size(),nullptr,&resource->PixelShader),"Create paper pixel shader");
+        const auto elements=BuildDefaultInputElements();
+        ThrowIfFailed(device->CreateInputLayout(elements.data(),static_cast<UINT>(elements.size()),vertex.data(),vertex.size(),&resource->InputLayout),"Create paper mesh layout");
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+        D3D11_SAMPLER_DESC description{}; description.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        description.AddressU=description.AddressV=description.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+        description.ComparisonFunc=D3D11_COMPARISON_NEVER; description.MaxLOD=D3D11_FLOAT32_MAX;
+        ThrowIfFailed(device->CreateSamplerState(&description,&sampler),"Create paper linear-clamp sampler");
+        auto result=std::make_unique<ShaderRuntimeMaterial>();
+        try {
+            result->set_Id("helengine.painting.face"); result->SetLayout(PaintMaterialLayoutFactory::Create());
+            result->SetRenderState(result->get_Layout()->get_RenderState()); result->set_LightingModel(RuntimeMaterialLightingModel::Unlit);
+            result->set_CastsShadows(false); result->set_ReceivesShadows(false);
+            MaterialShaderResources.emplace("helengine.painting.face",std::move(resource)); PaintingSamplerState=std::move(sampler);
+        } catch(...) {result->Dispose(); throw;}
+        return result.release();
+    }
+#endif
+
+#if __has_include("PaintMaterialLayoutFactory.hpp")
+    /// Retains already prepared shaders; layer creation performs no compiler work on the UI thread.
+    void Win32RenderManager3D::RegisterTextureLayerShaders(std::span<const uint8_t> vertex,std::span<const uint8_t> pixel) {
+        if(vertex.empty() || pixel.empty() || !TextureLayerVertex.empty())throw std::invalid_argument("Layer shaders require one initialization");
+        if(!PaintingSamplerState) {
+            D3D11_SAMPLER_DESC desc{};desc.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            desc.AddressU=desc.AddressV=desc.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;desc.MaxLOD=D3D11_FLOAT32_MAX;
+            ThrowIfFailed(Bootstrap.GetDevice()->CreateSamplerState(&desc,&PaintingSamplerState),"Create default layer sampler");
+        }
+        TextureLayerVertex.assign(vertex.begin(),vertex.end());TextureLayerPixel.assign(pixel.begin(),pixel.end());
+    }
+    /// Creates a normal transparent material sampling the retained camera output with alpha exactly once.
+    RuntimeMaterial* Win32RenderManager3D::CreateTextureLayerMaterial(RuntimeTexture* texture) {
+        if(!texture || texture->get_IsDisposed() || !texture->get_IsPremultipliedAlpha() || !ResolveTextureResourceView(texture) || TextureLayerVertex.empty())
+            throw std::invalid_argument("Layer material requires initialized shaders and a live premultiplied texture");
+        if(!TextureLayerRoot) {
+            auto resource=std::make_unique<Win32ShaderResource>();auto* device=Bootstrap.GetDevice();
+            ThrowIfFailed(device->CreateVertexShader(TextureLayerVertex.data(),TextureLayerVertex.size(),nullptr,&resource->VertexShader),"Create layer vertex shader");
+            ThrowIfFailed(device->CreatePixelShader(TextureLayerPixel.data(),TextureLayerPixel.size(),nullptr,&resource->PixelShader),"Create layer pixel shader");
+            const auto elements=BuildDefaultInputElements();
+            ThrowIfFailed(device->CreateInputLayout(elements.data(),UINT(elements.size()),TextureLayerVertex.data(),TextureLayerVertex.size(),&resource->InputLayout),"Create layer mesh layout");
+            auto root=std::make_unique<ShaderRuntimeMaterial>();
+            try {
+                root->set_Id("helengine.texture.layer");root->SetLayout(PaintMaterialLayoutFactory::CreateTransparentLayer());root->SetRenderState(root->get_Layout()->get_RenderState());
+                root->set_LightingModel(RuntimeMaterialLightingModel::Unlit);root->set_CastsShadows(false);root->set_ReceivesShadows(false);
+                MaterialShaderResources.emplace("helengine.texture.layer",std::move(resource));
+            }catch(...){root->Dispose();throw;}
+            TextureLayerRoot=root.release();
+        }
+        auto* result=static_cast<ShaderRuntimeMaterial*>(TextureLayerRoot->CreateInstance());
+        try {
+            result->get_Properties()->SetTexture("BaseImage",texture);result->get_Properties()->SetTexture("Overlay",texture);
+            const float values[]={1,1,1,1,0,1,1,1};Array<uint8_t> bytes(sizeof(values));std::memcpy(bytes.Data,values,sizeof(values));
+            result->get_Properties()->SetConstantBufferData("PaperAppearance",&bytes);
+        } catch(...){result->Dispose();delete result;throw;}
+        return result;
+    }
+#endif
+
     RuntimeMaterial* Win32RenderManager3D::BuildMaterialFromRawAsset(ContentManager* assetContentManager, HeCppString materialAssetPath) {
         return ShaderRuntimeMaterialLoader::BuildMaterialFromRawAsset(this, assetContentManager, materialAssetPath);
     }
@@ -1516,6 +1607,8 @@ PSInput VSMain(VSInput input) {
         ShaderRuntimeMaterial* shaderRuntimeMaterial = new ShaderRuntimeMaterial();
         RuntimeMaterial* runtimeMaterial = shaderRuntimeMaterial;
         runtimeMaterial->set_Id(materialId);
+        // Match the managed standard-material loader; explicit unlit instances override this after cloning.
+        runtimeMaterial->set_LightingModel(RuntimeMaterialLightingModel::MetalRoughPbr);
         runtimeMaterial->set_SupportsNormalMapping(!String::IsNullOrWhiteSpace(materialAsset->NormalTextureAssetId));
         runtimeMaterial->set_SupportsEmissive(!String::IsNullOrWhiteSpace(materialAsset->EmissiveTextureAssetId));
         runtimeMaterial->set_CastsShadows(materialAsset->CastsShadows);
@@ -1589,6 +1682,7 @@ PSInput VSMain(VSInput input) {
 
     /// Releases one runtime model previously created by the Windows renderer.
     void Win32RenderManager3D::ReleaseModel(RuntimeModel* model) {
+        HELENGINE_TRACY_ZONE_N("Resource.ReleaseModel");
         if (model == nullptr) {
             throw std::invalid_argument("Runtime model must be provided for release.");
         }
@@ -1684,6 +1778,10 @@ PSInput VSMain(VSInput input) {
 
     /// Releases Windows renderer-owned 3D resources.
     void Win32RenderManager3D::Dispose() {
+        while (!ColorLayerTargets.empty()) ReleaseCameraColorCache(ColorLayerTargets.begin()->first);
+        if(TextureLayerRoot) { TextureLayerRoot->Dispose();delete TextureLayerRoot;TextureLayerRoot=nullptr; }
+        TextureLayerVertex.clear();TextureLayerPixel.clear();
+
         ClearSceneInk();
 #ifdef HELENGINE_LIGHTMAP
         ClearSceneLightmap();
@@ -1695,7 +1793,10 @@ PSInput VSMain(VSInput input) {
         ShaderCompilation.reset();
         PipelinePrepared=false;
         ActiveToonPass = nullptr;
-        CameraToonPasses.clear();
+        for(const auto& camera:CameraTemporalIds) {Bootstrap.GetDlss().ReleaseViewport(camera.second);Bootstrap.RemoveDlssScaleBounds(camera.second);}
+        CameraTemporalPasses.clear();CameraTemporalIds.clear();NativeResolutionEntities.clear();ActiveTemporalPass=nullptr;
+        StaticQueues.clear();ActiveStaticQueue=nullptr;SubmittedStaticBatch=nullptr;
+        CameraToonPasses.clear(); CameraCropSources.clear(); CameraDepthOccluders.clear(); DepthOccluderBlend.Reset();
         MaterialShaderResources.clear();
         PreparedMaterials.Clear();
         MaterialConstantBuffers.Clear();
@@ -1732,6 +1833,7 @@ PSInput VSMain(VSInput input) {
 
     /// Draws cameras assigned to the selected host view in camera order, retaining shared cameras.
     void Win32RenderManager3D::Draw() {
+        StaticSourceDraws=0;StaticBatchDraws=0;StaticBatchRebuilds=0;
         if (!IsAlphaModeConfigured) {
             throw std::logic_error("The Windows 3D render bridge alpha mode must be configured before the first Draw.");
         }
@@ -1756,15 +1858,25 @@ PSInput VSMain(VSInput input) {
         }
 
         if (Core::get_Instance() == nullptr || Core::get_Instance()->get_ObjectManager() == nullptr) {
+            if (OutputBootstrap == &Bootstrap) ComposedFrame.Release();
             OutputReadiness.ObservePass(false);
             ClearBackBuffer(0.0f, 0.0f, 0.0f, 1.0f);
-            if (RenderManager2DBridge) RenderManager2DBridge->RenderDebugBuildIndicator();
+            if(OutputBootstrap==&Bootstrap) {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Draws",static_cast<int64_t>(StaticBatchDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Rebuilds",static_cast<int64_t>(StaticBatchRebuilds));
+        } else {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.Draws",static_cast<int64_t>(StaticBatchDraws));
+        }
+        if (RenderManager2DBridge) RenderManager2DBridge->RenderDebugBuildIndicator();
             HasWrittenRenderSnapshot = true;
             return;
         }
 
         List<ICamera*>* cameras = Core::get_Instance()->get_ObjectManager()->get_Cameras();
         if (cameras == nullptr || cameras->Count() == 0) {
+            if (OutputBootstrap == &Bootstrap) ComposedFrame.Release();
             OutputReadiness.ObservePass(false);
             if (!HasWrittenRenderSnapshot) {
                 AppendRenderSnapshotLine("camera count=0");
@@ -1772,7 +1884,15 @@ PSInput VSMain(VSInput input) {
             }
 
             ClearBackBuffer(0.0f, 0.0f, 0.0f, 1.0f);
-            if (RenderManager2DBridge) RenderManager2DBridge->RenderDebugBuildIndicator();
+            if(OutputBootstrap==&Bootstrap) {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Draws",static_cast<int64_t>(StaticBatchDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Rebuilds",static_cast<int64_t>(StaticBatchRebuilds));
+        } else {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.Draws",static_cast<int64_t>(StaticBatchDraws));
+        }
+        if (RenderManager2DBridge) RenderManager2DBridge->RenderDebugBuildIndicator();
             HasWrittenRenderSnapshot = true;
             return;
         }
@@ -1781,6 +1901,35 @@ PSInput VSMain(VSInput input) {
             AppendRenderSnapshotLine("camera count=" + std::to_string(cameras->Count()));
             AppendRenderDiagnosticsLine("3d.camera_count=" + std::to_string(cameras->Count()));
         }
+
+        if(OutputBootstrap==&Bootstrap) {
+            const bool hdr=OutputBootstrap->IsHdrOutput();
+            const float white=OutputBootstrap->GetSdrWhiteScale();
+            if(hdr!=ColorCacheHdr || white!=ColorCacheWhiteScale) {
+                while(!ColorLayerTargets.empty()) ReleaseCameraColorCache(ColorLayerTargets.begin()->first);
+                ComposedFrame.Release();ColorCacheHdr=hdr;ColorCacheWhiteScale=white;
+            }
+        }
+        const bool compositionEligible = BuildCompositionKey(cameras, CompositionKey);
+        if(OutputBootstrap==&Bootstrap) {
+            const uint64_t pixels=uint64_t(OutputBootstrap->GetWidth())*OutputBootstrap->GetHeight();
+            CompositionReserveBytes=compositionEligible && pixels<=4ull*1024*1024 ? pixels*(ColorCacheHdr?8:4) : 0;
+            if(ComposedFrame.GetAllocatedBytes()>CompositionReserveBytes) ComposedFrame.Release();
+            while(ColorLayerBytes>64ull*1024*1024-CompositionReserveBytes) ReleaseCameraColorCache(ColorLayerTargets.begin()->first);
+        }
+        if (compositionEligible && OutputReadiness.IsComplete()) {
+            auto output = GetCompositionOutput();
+            if (ComposedFrame.Restore(Bootstrap.GetDeviceContext(), output.Get(), CompositionKey)) {
+                // The exact color image is complete; authored clears/depth remain available on the next full draw.
+                OutputReadiness.ObservePass(true);
+                RenderManager2DBridge->RenderDebugBuildIndicator();
+                HasWrittenRenderSnapshot = true;
+                return;
+            }
+        }
+        // Keep the bounded allocation through ordinary content changes (including the FPS label).
+        // A new retained layer releases this storage first if it needs that part of the shared budget.
+        if (OutputBootstrap == &Bootstrap) ComposedFrame.Invalidate();
 
         bool renderedAnyCamera = false;
         bool clearedColorBuffer = false;
@@ -1791,13 +1940,25 @@ PSInput VSMain(VSInput input) {
             }
 
             if (camera->get_RenderTarget() != nullptr) {
+                if(OutputBootstrap != &Bootstrap) continue;
+                ActiveRenderTarget = RenderManager2DBridge->SelectCameraTarget(camera->get_RenderTarget());
+                try {
+                    RenderCamera(camera, camera->get_ClearSettings().get_ClearColorEnabled());
+                    Bootstrap.GetDeviceContext()->OMSetRenderTargets(0, nullptr, nullptr);
+                    if(ActiveRenderTarget->GenerateMips) Bootstrap.GetDeviceContext()->GenerateMips(ActiveRenderTarget->ShaderResourceView.Get());
+                    RenderManager2DBridge->NotifyTextureContentChanged();
+                } catch(...) {
+                    ActiveRenderTarget=nullptr;RenderManager2DBridge->SelectCameraTarget(nullptr);throw;
+                }
+                ActiveRenderTarget=nullptr;RenderManager2DBridge->SelectCameraTarget(nullptr);
                 continue;
             }
             if (!IsCameraVisibleInWindow(camera, get_RenderWindowHandle())) {
                 continue;
             }
 
-            if(!RenderCamera(camera, !clearedColorBuffer)) continue;
+            if (!RenderCachedColorLayer(camera, !clearedColorBuffer)
+                && !RenderCamera(camera, !clearedColorBuffer)) continue;
             clearedColorBuffer = true;
             renderedAnyCamera = true;
         }
@@ -1807,6 +1968,22 @@ PSInput VSMain(VSInput input) {
             ClearBackBuffer(0.0f, 0.0f, 0.0f, 1.0f);
         }
 
+        if (renderedAnyCamera && compositionEligible && OutputReadiness.IsComplete()
+            && BuildCompositionKey(cameras, VerifiedCompositionKey) && CompositionKey == VerifiedCompositionKey) {
+            // Capturing before the final debug indicator keeps that independent overlay live on every frame.
+            auto output = GetCompositionOutput();
+            const uint64_t remainingBytes = ColorLayerBytes < 64ull * 1024 * 1024 ? 64ull * 1024 * 1024 - ColorLayerBytes : 0;
+            ComposedFrame.Capture(Bootstrap.GetDevice(), Bootstrap.GetDeviceContext(), output.Get(), CompositionKey, remainingBytes);
+        }
+
+        if(OutputBootstrap==&Bootstrap) {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Draws",static_cast<int64_t>(StaticBatchDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Main.Rebuilds",static_cast<int64_t>(StaticBatchRebuilds));
+        } else {
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.SourceDraws",static_cast<int64_t>(StaticSourceDraws));
+            HELENGINE_TRACY_PLOT("Render.StaticBatch.Glass.Draws",static_cast<int64_t>(StaticBatchDraws));
+        }
         if (RenderManager2DBridge) RenderManager2DBridge->RenderDebugBuildIndicator();
         HasWrittenRenderSnapshot = true;
     }
@@ -1816,6 +1993,71 @@ PSInput VSMain(VSInput input) {
         return OutputReadiness.IsComplete() && RenderManager2DBridge!=nullptr && RenderManager2DBridge->IsPipelineReady();
     }
 
+    void Win32RenderManager3D::BeginStaticDrawables(ICamera* camera,int pass) {
+        if(ActiveStaticQueue)throw std::logic_error("Static batch traversals cannot overlap.");
+        ActiveStaticQueue=&StaticQueues[camera][pass];ActiveStaticQueue->Begin();
+    }
+    void Win32RenderManager3D::EndStaticDrawables() {
+        FlushStaticDrawables();ActiveStaticQueue->End();ActiveStaticQueue=nullptr;
+    }
+    bool Win32RenderManager3D::QueueStaticDrawable(IDrawable3D* drawable) {
+        if(!ActiveStaticQueue || SubmittedStaticBatch || !ActiveToonPass || InkCaptureActive || SsgiCaptureActive || DepthOccluderActive || IsShadowPassActive)return false;
+#ifdef HELENGINE_LIGHTMAP
+        if(SceneLightmap)return false;
+#endif
+        auto* entity=drawable->get_Parent();if(!entity->get_Static())return false;
+        const auto world=StoreMatrix(entity->get_WorldTransformMatrix());
+        const float determinant=DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&world)));
+        if(!std::isfinite(determinant) || std::abs(determinant)<1e-20f)return false;
+        auto* model=static_cast<Win32RuntimeModel*>(drawable->get_Model());if(!model || !model->StaticGeometry)return false;
+        auto* materials=drawable->get_Materials();const int count=ResolveRuntimeSubmeshCount(model);
+        std::vector<DirectX11StaticMeshItem> items;std::vector<std::string> keys;
+        for(int slot=0;slot<count;++slot) {
+            auto* material=ResolveRuntimeMaterialForSubmesh(materials,slot);
+            if(!material || !material->get_RenderState())return false;
+            auto* state=material->get_RenderState();
+            if(state->get_BlendMode()!=MaterialBlendMode::Opaque || !state->get_DepthTestEnabled() || !state->get_DepthWriteEnabled())return false;
+            const auto style=ActiveToonPass->GetStaticBatchStyle(material);if(style[6]>0.5f)return false;
+            auto* submesh=ResolveRuntimeSubmesh(model,slot);
+            if(ResolveDirectXTopology(submesh)!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)return false;
+            const auto& prepared=GetPreparedMaterial(RequireShaderRuntimeMaterial(material));if(!prepared.HasStaticBaseColor)return false;
+            std::string key;const int flags[]={static_cast<int>(state->get_CullMode()),static_cast<int>(material->get_LightingModel()),material->get_ReceivesShadows()?1:0,material->get_SupportsEmissive()?1:0,static_cast<int>(drawable->get_RenderOrder3D())};
+            key.append(reinterpret_cast<const char*>(flags),sizeof(flags));key.append(reinterpret_cast<const char*>(style.data()),sizeof(style));
+            key.append(reinterpret_cast<const char*>(&prepared.StaticBaseColor[3]),sizeof(float));
+            const auto constantsCount=prepared.Constants.size();key.append(reinterpret_cast<const char*>(&constantsCount),sizeof(constantsCount));
+            for(const auto& binding:prepared.Constants) {
+                if(binding.Slot==3)continue;
+                const auto* buffer=binding.Buffer?binding.Buffer->Get():nullptr;
+                key.append(reinterpret_cast<const char*>(&binding.Slot),sizeof(binding.Slot));key.append(reinterpret_cast<const char*>(&buffer),sizeof(buffer));
+            }
+            const auto texturesCount=prepared.Textures.size();key.append(reinterpret_cast<const char*>(&texturesCount),sizeof(texturesCount));
+            for(const auto& binding:prepared.Textures) {
+                key.append(reinterpret_cast<const char*>(&binding.Slot),sizeof(binding.Slot));key.append(reinterpret_cast<const char*>(&binding.Value),sizeof(binding.Value));key.append(reinterpret_cast<const char*>(&binding.DiffuseFallback),sizeof(binding.DiffuseFallback));
+            }
+            DirectX11StaticMeshItem item;item.Source=model->StaticGeometry;item.Owner=drawable;item.MaterialSlot=slot;
+            const auto first=ResolveRuntimeSubmeshStart(submesh),elements=ResolveRuntimeSubmeshElementCount(submesh,model);
+            if(first<0 || elements<=0 || elements%3!=0)return false;
+            item.First=static_cast<uint32_t>(first);item.Count=static_cast<uint32_t>(elements);item.World=world;
+            std::memcpy(&item.Color,prepared.StaticBaseColor,sizeof(item.Color));item.Part=ActiveToonPass->GetStaticBatchPart(drawable);
+            items.push_back(std::move(item));keys.push_back(std::move(key));
+        }
+        for(size_t i=0;i<items.size();++i)ActiveStaticQueue->Add(std::move(keys[i]),items[i]);
+        return !items.empty();
+    }
+    void Win32RenderManager3D::FlushStaticDrawables() {
+        if(!ActiveStaticQueue || SubmittedStaticBatch)return;
+        for(auto* group:ActiveStaticQueue->Pending) {
+            const auto previousRebuilds=group->Batch.Rebuilds;
+            group->Batch.Update(Bootstrap.GetDevice(),group->Pending);
+            if(TemporalMotionPass && ActiveTemporalPass && previousRebuilds!=group->Batch.Rebuilds)ActiveTemporalPass->InvalidateStaticBatch(&group->Batch);
+            StaticBatchRebuilds+=group->Batch.Rebuilds-previousRebuilds;
+            SubmittedStaticBatch=&group->Batch;
+            try {Visit(static_cast<IDrawable3D*>(const_cast<void*>(group->Pending.front().Owner)));}
+            catch(...){SubmittedStaticBatch=nullptr;throw;}
+            StaticSourceDraws+=group->Pending.size();++StaticBatchDraws;SubmittedStaticBatch=nullptr;
+        }
+        if(!ActiveStaticQueue->Pending.empty())ActiveStaticQueue->Barrier();
+    }
     /// Draws one queued mesh for the currently active camera.
     void Win32RenderManager3D::Visit(IDrawable3D* drawable) {
         if (IsShadowPassActive) {
@@ -1830,11 +2072,16 @@ PSInput VSMain(VSInput input) {
             return;
         }
 
+        if(ActiveTemporalPass && !InkCaptureActive && !SsgiCaptureActive && IsNativeResolutionDrawable(drawable)!=NativeResolutionPass) return;
+        if(!SubmittedStaticBatch && ActiveStaticQueue){if(QueueStaticDrawable(drawable))return;FlushStaticDrawables();}
         RuntimeModel* modelBase = drawable->get_Model();
         if (modelBase == nullptr) {
             return;
         }
 
+        HELENGINE_TRACY_DETAIL_GPU("Mesh/model=" + modelBase->get_Id().raw()
+            + "/layer=" + std::to_string(drawable->get_Parent()->get_LayerMask())
+            + (DepthOccluderActive ? "/depth-only" : "/color"));
         auto* model = static_cast<Win32RuntimeModel*>(modelBase);
         if (!model->VertexBuffer) {
             return;
@@ -1845,13 +2092,13 @@ PSInput VSMain(VSInput input) {
         RuntimeMaterial* snapshotRootMaterial = snapshotRuntimeMaterial != nullptr ? snapshotRuntimeMaterial->ResolveRootMaterial() : nullptr;
 
         ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
-        const UINT stride = sizeof(Win32VertexPositionNormalUV);
+        const UINT stride = SubmittedStaticBatch ? sizeof(DirectX11StaticMeshBatch::Vertex) : sizeof(Win32VertexPositionNormalUV);
         const UINT offset = 0;
-        ID3D11Buffer* vertexBuffer = model->VertexBuffer.Get();
+        ID3D11Buffer* vertexBuffer = SubmittedStaticBatch ? SubmittedStaticBatch->Vertices.Get() : model->VertexBuffer.Get();
         context->IASetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
 
-        if (model->IndexBuffer && model->IndexCount > 0) {
-            context->IASetIndexBuffer(model->IndexBuffer.Get(), model->IndexFormat, 0);
+        if (SubmittedStaticBatch || (model->IndexBuffer && model->IndexCount > 0)) {
+            context->IASetIndexBuffer(SubmittedStaticBatch ? SubmittedStaticBatch->Indices.Get() : model->IndexBuffer.Get(), SubmittedStaticBatch ? DXGI_FORMAT_R32_UINT : model->IndexFormat, 0);
         }
 
         Entity* parent = drawable->get_Parent();
@@ -1888,7 +2135,7 @@ PSInput VSMain(VSInput input) {
         float3 scale = parent->get_Scale();
         float3 position = parent->get_Position();
 
-        ::float4x4 world = parent->get_WorldTransformMatrix();
+        ::float4x4 world = SubmittedStaticBatch ? ::float4x4::get_Identity() : parent->get_WorldTransformMatrix();
 
         if (GroundCubeProbeGroundDebugCount < 16 && IsGroundCubeProbeGround(parent)) {
             HasWrittenGroundCubeProbeGroundDebug = true;
@@ -1991,6 +2238,7 @@ PSInput VSMain(VSInput input) {
         ::float4x4 worldViewProjection;
         float4x4::Multiply__ref0_ref1_out2(world, CurrentViewProjection, worldViewProjection);
 
+        if(TemporalMotionPass) {DrawTemporalMotion(drawable,model,worldViewProjection);return;}
         ::float4x4 transposedWorldViewProjection;
         float4x4::Transpose__ref0_out1(worldViewProjection, transposedWorldViewProjection);
 
@@ -2044,7 +2292,9 @@ PSInput VSMain(VSInput input) {
 
         try {
             int32_t submeshCount = ResolveRuntimeSubmeshCount(modelBase);
-            for (int32_t submeshIndex = 0; submeshIndex < submeshCount; submeshIndex++) {
+            const int32_t firstBatchSlot=SubmittedStaticBatch?SubmittedStaticBatch->Items.front().MaterialSlot:0;
+            if(SubmittedStaticBatch)submeshCount=firstBatchSlot+1;
+            for (int32_t submeshIndex = firstBatchSlot; submeshIndex < submeshCount; submeshIndex++) {
                 RuntimeSubmesh* submesh = ResolveRuntimeSubmesh(modelBase, submeshIndex);
                 RuntimeMaterial* runtimeMaterial = ResolveRuntimeMaterialForSubmesh(runtimeMaterials, submeshIndex);
                 RuntimeMaterial* rootMaterial = runtimeMaterial != nullptr ? runtimeMaterial->ResolveRootMaterial() : nullptr;
@@ -2070,7 +2320,7 @@ PSInput VSMain(VSInput input) {
                     runtimeMaterial != nullptr && runtimeMaterial->get_ReceivesShadows() ? 1.0f : 0.0f,
                     runtimeMaterial != nullptr && runtimeMaterial->get_SupportsEmissive() ? 1.0f : 0.0f,
                     runtimeMaterial != nullptr && runtimeMaterial->get_RenderState()->get_BlendMode()==MaterialBlendMode::AlphaBlend ? 1.0f : 0.0f,
-                    0.0f);
+                    runtimeMaterial != nullptr && runtimeMaterial->get_LightingModel()==RuntimeMaterialLightingModel::Unlit ? 1.0f : 0.0f);
                 constants.LightDirection = DirectX::XMFLOAT4(-0.35f, -0.65f, -0.55f, 0.0f);
                 constants.LightColor = DirectX::XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
                 constants.AmbientColor = DirectX::XMFLOAT4(0.16f, 0.18f, 0.22f, 1.0f);
@@ -2083,19 +2333,23 @@ PSInput VSMain(VSInput input) {
                     }
 
                     visitStage = "apply_material";
-                    ApplyMaterial(runtimeMaterial != nullptr ? runtimeMaterial : rootMaterial);
-                    ID3D11Buffer* forwardLightBuffer = ForwardLightConstantBuffer.Get();
-                    context->PSSetConstantBuffers(1, 1, &forwardLightBuffer);
-                    ID3D11Buffer* shadowBuffer = ShadowConstantBuffer.Get();
-                    context->PSSetConstantBuffers(2, 1, &shadowBuffer);
-                    ID3D11ShaderResourceView* shadowShaderResourceView = ShadowMapShaderResourceView.Get();
-                    context->PSSetShaderResources(1, 1, &shadowShaderResourceView);
-                    ID3D11SamplerState* shadowSamplerState = ShadowSamplerState.Get();
-                    context->PSSetSamplers(1, 1, &shadowSamplerState);
-                    ID3D11ShaderResourceView* pointShadowShaderResources[4] = { nullptr, nullptr, nullptr, nullptr };
-                    context->PSSetShaderResources(2, 4, pointShadowShaderResources);
-                    ID3D11SamplerState* pointShadowSamplerState = nullptr;
-                    context->PSSetSamplers(2, 1, &pointShadowSamplerState);
+                    ApplyMaterial(runtimeMaterial != nullptr ? runtimeMaterial : rootMaterial, ActiveToonPass == nullptr && !SsgiCaptureActive);
+                    if(ActiveToonPass!=nullptr) {
+                        // Reuse resolved inherited bindings from the material cache, matching the actual diffuse upload.
+                        const auto& prepared=GetPreparedMaterial(RequireShaderRuntimeMaterial(runtimeMaterial != nullptr ? runtimeMaterial : rootMaterial));
+                        for(const auto& binding:prepared.Textures) {
+                            if(binding.DiffuseFallback && binding.Value!=nullptr && binding.Value->get_UsesRgbFontCoverage()) {
+                                constants.MaterialFlags.w+=2.0f;
+                                break;
+                            }
+                        }
+                    }
+                    // The paper/layer contracts own b1 and t1. Scene defaults may fill only registers
+                    // that the material did not declare; applying lights/shadows unconditionally here
+                    // replaces PaperAppearance and the live Overlay after their correct binding.
+                    const auto& prepared=GetPreparedMaterial(RequireShaderRuntimeMaterial(runtimeMaterial != nullptr ? runtimeMaterial : rootMaterial));
+                    prepared.BindUnclaimedSceneResources(context,ForwardLightConstantBuffer.Get(),
+                        ShadowConstantBuffer.Get(),ShadowMapShaderResourceView.Get(),ShadowSamplerState.Get());
                 } else {
                     visitStage = "bind_default_pipeline";
                     RenderManager2DBridge->BindOutputEncoding();
@@ -2108,13 +2362,16 @@ PSInput VSMain(VSInput input) {
                 }
 
                 visitStage = "update_transform_buffer";
-                context->UpdateSubresource(TransformBuffer.Get(), 0, nullptr, &constants, 0, 0);
+                {
+                    HELENGINE_TRACY_DETAIL_GPU("Upload.Transform/bytes=" + std::to_string(sizeof(constants)));
+                    context->UpdateSubresource(TransformBuffer.Get(), 0, nullptr, &constants, 0, 0);
+                }
 
                 if (ActiveToonPass != nullptr) {
                     if (rootMaterial == nullptr) {
                         throw std::logic_error("Camera toon geometry requires a packaged standard material.");
                     }
-                    const bool inkGeometry=SceneInk && (InkCaptureActive || ActiveToonPass==CameraToonPasses.at(InkFirstCamera).get() || ActiveToonPass==CameraToonPasses.at(InkSecondCamera).get());
+                    const bool inkGeometry=SceneInk && (InkCaptureActive || UsesSceneInkPass(ActiveToonPass));
                     if(InkCaptureActive) ActiveToonPass->BindCaptureGeometry(context,runtimeMaterial);
                     else ActiveToonPass->BindRegisteredGeometry(context,runtimeMaterial,inkGeometry,constants.MaterialFlags.z>0.5f,drawable);
                     if(inkGeometry) SceneInk->Bind(context,InkCaptureActive);
@@ -2131,8 +2388,8 @@ PSInput VSMain(VSInput input) {
                     ActiveGiUsage->BindGeometry();
                 }
 #endif
-                int32_t startElement = ResolveRuntimeSubmeshStart(submesh);
-                int32_t elementCount = ResolveRuntimeSubmeshElementCount(submesh, model);
+                int32_t startElement = SubmittedStaticBatch ? 0 : ResolveRuntimeSubmeshStart(submesh);
+                int32_t elementCount = SubmittedStaticBatch ? static_cast<int32_t>(SubmittedStaticBatch->IndexCount) : ResolveRuntimeSubmeshElementCount(submesh, model);
                 if (elementCount <= 0) {
                     continue;
                 }
@@ -2153,11 +2410,17 @@ PSInput VSMain(VSInput input) {
                 if(lightmapDraw) {ActiveToonPass->BindLightmapGeometry(context,runtimeMaterial);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);context->Draw(lightmapDraw->Count,0);Win32SceneLightmap::Unbind(context);context->IASetVertexBuffers(0,1,&vertexBuffer,&stride,&offset);continue;}
 #endif
                 context->IASetPrimitiveTopology(ResolveDirectXTopology(submesh));
+                if(SubmittedStaticBatch)ActiveToonPass->BindStaticBatchVertex(context);
                 visitStage = model->IndexBuffer && model->IndexCount > 0 ? "draw_indexed" : "draw_vertices";
-                if (model->IndexBuffer && model->IndexCount > 0) {
+                {
+                HELENGINE_TRACY_DETAIL_GPU("Submit/" + std::string(model->IndexBuffer && model->IndexCount > 0 ? "DrawIndexed" : "Draw")
+                    + "/elements=" + std::to_string(elementCount) + "/submesh=" + std::to_string(submeshIndex)
+                    + "/material=" + (rootMaterial ? rootMaterial->get_Id().raw() : std::string("default")));
+                if (SubmittedStaticBatch || (model->IndexBuffer && model->IndexCount > 0)) {
                     context->DrawIndexed(static_cast<UINT>(elementCount), static_cast<UINT>(startElement), 0);
                 } else {
                     context->Draw(static_cast<UINT>(elementCount), static_cast<UINT>(startElement));
+                }
                 }
 #ifdef HELENGINE_VOXEL_GI
                 if(ActiveToonPass!=nullptr) {
@@ -2486,6 +2749,57 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Registers one live camera without changing engine-core or other platform contracts.
+    /// Registers only the isolated camera's final output rectangle, leaving shared scene outputs untouched.
+    void Win32RenderManager3D::ConfigureCameraOutputCrop(ICamera* camera, ICamera* source, const D3D11_RECT& rectangle) {
+        if(!camera || !source || camera==source) throw std::invalid_argument("Camera crop requires distinct live cameras.");
+        auto origin=CameraToonPasses.find(source);
+        if(origin==CameraToonPasses.end()) throw std::logic_error("Camera crop requires an initialized source presentation pass.");
+        if(CameraToonPasses.find(camera)==CameraToonPasses.end()) ConfigureCameraToon(camera,true,0,0,4);
+        CameraToonPasses.at(camera)->ConfigureOutputCrop(*CameraToonPasses.at(source),rectangle);
+        CameraCropSources[camera]=source;
+    }
+
+    bool Win32RenderManager3D::UsesSceneInk(ICamera* camera) const {
+        auto crop=CameraCropSources.find(camera);
+        if(crop!=CameraCropSources.end()) camera=crop->second;
+        return SceneInk && (camera==InkFirstCamera || camera==InkSecondCamera);
+    }
+
+    bool Win32RenderManager3D::UsesSceneInkPass(const Win32CameraToonPass* pass) const {
+        if(!SceneInk || !pass) return false;
+        for(const auto& entry:CameraToonPasses) {
+            if(entry.second.get()==pass) return UsesSceneInk(entry.first);
+        }
+        return false;
+    }
+
+    void Win32RenderManager3D::ConfigureCameraDepthOccluder(ICamera* camera, ICamera* occluder) {
+        if(!camera || !occluder || camera==occluder) throw std::invalid_argument("Depth occlusion requires distinct live cameras.");
+        if(!DepthOccluderBlend) {
+            D3D11_BLEND_DESC description{};
+            auto& target=description.RenderTarget[0];
+            target.SrcBlend=D3D11_BLEND_ONE; target.DestBlend=D3D11_BLEND_ZERO; target.BlendOp=D3D11_BLEND_OP_ADD;
+            target.SrcBlendAlpha=D3D11_BLEND_ONE; target.DestBlendAlpha=D3D11_BLEND_ZERO; target.BlendOpAlpha=D3D11_BLEND_OP_ADD;
+            // Independent blending is disabled: target zero's zero write mask applies to every MRT.
+            ThrowIfFailed(Bootstrap.GetDevice()->CreateBlendState(&description,DepthOccluderBlend.GetAddressOf()),"Create depth-only camera blend state");
+        }
+        CameraDepthOccluders[camera]=occluder;
+    }
+
+    void Win32RenderManager3D::RenderCameraDepthOccluder(ICamera* camera) {
+        HELENGINE_TRACY_DETAIL_GPU("Camera.DepthOccluder");
+        auto found=CameraDepthOccluders.find(camera);
+        if(found==CameraDepthOccluders.end()) return;
+        auto* queue=found->second->get_RenderQueue3D();
+        if(!queue) return;
+        DepthOccluderActive=true;
+        try {
+            if(auto* ordered=dynamic_cast<RenderList3D*>(queue)) ordered->VisitCameraOrdered(this,found->second);
+            else queue->VisitOrdered(this);
+        } catch(...) { DepthOccluderActive=false; throw; }
+        DepthOccluderActive=false;
+    }
+
     void Win32RenderManager3D::ConfigureCameraToon(ICamera* camera, bool enabled, float outsidePixels, float insidePixels, int bands) {
         if (camera == nullptr || camera->get_Parent() == nullptr) {
             throw std::invalid_argument("Camera toon requires a live camera with an owning entity.");
@@ -2516,10 +2830,16 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Borrows the exact material instance submitted by the camera's drawable.
-    void Win32RenderManager3D::ConfigureCameraToonMaterialEffects(ICamera* camera, RuntimeMaterial* material, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly) {
+    /// Updates a resin lamp only after its camera and material have been registered.
+    void Win32RenderManager3D::ConfigureCameraResinLamp(ICamera* camera, RuntimeMaterial* material, float x, float y, float brightness, float aspect) {
+        auto found=CameraToonPasses.find(camera);
+        if(found==CameraToonPasses.end()) throw std::invalid_argument("Resin lamps require a registered camera.");
+        found->second->ConfigureResinLamp(material,x,y,brightness,aspect);
+    }
+    void Win32RenderManager3D::ConfigureCameraToonMaterialEffects(ICamera* camera, RuntimeMaterial* material, float reflectivity, float bloomWeight, bool pearlSurface, bool toonSurface, float outlineScale, float metallic, bool outlineOnly, float resinStrength) {
         auto found=CameraToonPasses.find(camera);
         if(found==CameraToonPasses.end()) throw std::invalid_argument("Camera material effects require prior ConfigureCameraToon registration.");
-        found->second->ConfigureMaterialEffects(material,reflectivity,bloomWeight,pearlSurface,toonSurface,outlineScale,metallic,outlineOnly);
+        found->second->ConfigureMaterialEffects(material,reflectivity,bloomWeight,pearlSurface,toonSurface,outlineScale,metallic,outlineOnly,resinStrength);
     }
 
     /// Performs the explicitly requested environment upload on the renderer's immediate context.
@@ -2535,9 +2855,91 @@ PSInput VSMain(VSInput input) {
         CameraShadowPeers[camera] = peer;
     }
 
+    /// <summary>Passes validated Windows-only settings to the shared device owner.</summary>
+    void Win32RenderManager3D::ConfigureDlss(int mode,bool dynamicResolution,double gpuBudgetMilliseconds) {
+        const int previousMode=Bootstrap.GetDlssMode();
+        Bootstrap.ConfigureDlss(mode,dynamicResolution,gpuBudgetMilliseconds);
+        AppendRenderDiagnosticsLine("dlss.configured mode="+std::to_string(mode)+" dynamic="+std::to_string(dynamicResolution)
+            +" budget_ms="+std::to_string(gpuBudgetMilliseconds)+" available="+std::to_string(Bootstrap.GetDlss().IsAvailable())
+            +" reason="+Bootstrap.GetDlss().GetUnavailableReason());
+        if(previousMode!=Bootstrap.GetDlssMode()) {DlssEvaluated=false;for(auto& camera:CameraTemporalPasses) camera.second->Invalidate();}
+    }
+    /// <summary>Creates independent temporal camera state without affecting unregistered cameras.</summary>
+    void Win32RenderManager3D::ConfigureCameraDlss(ICamera* camera,bool enabled) {
+        if(!camera) throw std::invalid_argument("DLSS camera registration requires a camera.");
+        if(enabled) {
+            if(CameraTemporalPasses.contains(camera)) return;
+            if(!NextTemporalViewportId) throw std::overflow_error("DLSS viewport identities exhausted.");
+            CameraTemporalIds.emplace(camera,NextTemporalViewportId++);
+            CameraTemporalPasses.emplace(camera,std::make_unique<Win32CameraTemporalPass>(Bootstrap.GetDevice()));
+        } else {
+            const auto id=CameraTemporalIds.find(camera);
+            if(id!=CameraTemporalIds.end()) {Bootstrap.GetDlss().ReleaseViewport(id->second);Bootstrap.RemoveDlssScaleBounds(id->second);CameraTemporalIds.erase(id);}
+            StaticQueues.erase(camera);
+        CameraTemporalPasses.erase(camera);
+        }
+    }
+    /// <summary>Registers borrowed subtree roots; callers remove them before destroying their scene entities.</summary>
+    void Win32RenderManager3D::ConfigureNativeResolutionEntity(Entity* entity,bool enabled) {
+        if(!entity) throw std::invalid_argument("Native-resolution registration requires an entity.");
+        if(enabled) NativeResolutionEntities.insert(entity);else NativeResolutionEntities.erase(entity);
+    }
+    /// <summary>Separates actual SDK execution from hardware availability and asynchronous shader preparation.</summary>
+    double Win32RenderManager3D::GetGpuRenderMilliseconds() const {return Bootstrap.GetGpuRenderMilliseconds();}
+
+    ::int4 Win32RenderManager3D::GetSceneRenderResolution() const { return SceneRenderResolution; }
+
+    int Win32RenderManager3D::GetDlssStatus() const {
+        if(Bootstrap.GetDlssMode()==0) return 0;
+        if(!Bootstrap.GetDlss().IsAvailable()) return 2;
+        return DlssEvaluated?1:3;
+    }
+    /// <summary>Preserves all text meshes and explicitly opted-in icon geometry as native 3D content.</summary>
+    bool Win32RenderManager3D::IsNativeResolutionDrawable(IDrawable3D* drawable) const {
+#if __has_include("TextMeshComponent.hpp")
+        if(dynamic_cast<TextMeshComponent*>(drawable)) return true;
+#endif
+        for(Entity* entity=drawable->get_Parent();entity;entity=entity->get_Parent()) if(NativeResolutionEntities.contains(entity)) return true;
+        return false;
+    }
+    /// <summary>Uses actual prior GPU vertex positions for rigid and animated motion with the same submesh topology and alpha.</summary>
+    void Win32RenderManager3D::DrawTemporalMotion(IDrawable3D* drawable,Win32RuntimeModel* model,const ::float4x4& worldViewProjection) {
+        auto* context=Bootstrap.GetDeviceContext();auto* materials=drawable->get_Materials();const auto clip=StoreMatrix(worldViewProjection);
+        const int first=SubmittedStaticBatch?SubmittedStaticBatch->Items.front().MaterialSlot:0;
+        const int count=SubmittedStaticBatch?first+1:ResolveRuntimeSubmeshCount(model);bool submitted=false;
+        const void* motionIdentity=SubmittedStaticBatch?static_cast<const void*>(SubmittedStaticBatch):drawable;
+        ID3D11Buffer* motionVertices=SubmittedStaticBatch?SubmittedStaticBatch->Vertices.Get():model->VertexBuffer.Get();
+        for(int index=first;index<count;++index) {
+            auto* material=ResolveRuntimeMaterialForSubmesh(materials,index);
+            if(ActiveToonPass && ActiveToonPass->WritesAuxiliaryContours(material)) continue;
+            if(material) {ApplyMaterial(material, false);ApplyMaterialRasterizer(material);}
+            auto* submesh=ResolveRuntimeSubmesh(model,index);
+            const int32_t startElement=SubmittedStaticBatch?0:ResolveRuntimeSubmeshStart(submesh);
+            const int32_t elementCount=SubmittedStaticBatch?static_cast<int32_t>(SubmittedStaticBatch->IndexCount):ResolveRuntimeSubmeshElementCount(submesh,model);
+            ActiveTemporalPass->BindObject(context,motionIdentity,motionVertices,clip,SubmittedStaticBatch?sizeof(DirectX11StaticMeshBatch::Vertex):32);submitted=true;
+            context->IASetPrimitiveTopology(ResolveDirectXTopology(submesh));
+            if(SubmittedStaticBatch || (model->IndexBuffer && model->IndexCount>0)) context->DrawIndexed(static_cast<UINT>(elementCount),static_cast<UINT>(startElement),0);
+            else context->Draw(static_cast<UINT>(elementCount),static_cast<UINT>(startElement));
+        }
+        // An outline-only proxy has no visible surface and therefore no temporal ownership.
+        if(submitted) ActiveTemporalPass->EndObject(context,motionIdentity,motionVertices,clip);
+    }
+
     /// Removes exact camera identity without dereferencing a camera during entity teardown.
     void Win32RenderManager3D::ClearCameraToon(ICamera* camera) {
+        CameraDepthOccluders.erase(camera);
+        for(auto entry=CameraDepthOccluders.begin();entry!=CameraDepthOccluders.end();) {
+            if(entry->second==camera) entry=CameraDepthOccluders.erase(entry); else ++entry;
+        }
+        CameraCropSources.erase(camera);
+        for(auto entry=CameraCropSources.begin();entry!=CameraCropSources.end();) {
+            if(entry->second==camera) entry=CameraCropSources.erase(entry); else ++entry;
+        }
         if (camera == nullptr) throw std::invalid_argument("Camera toon removal requires a camera identity.");
+        auto temporalId=CameraTemporalIds.find(camera);
+        if(temporalId!=CameraTemporalIds.end()) {Bootstrap.GetDlss().ReleaseViewport(temporalId->second);Bootstrap.RemoveDlssScaleBounds(temporalId->second);CameraTemporalIds.erase(temporalId);}
+        StaticQueues.erase(camera);
+        CameraTemporalPasses.erase(camera);
         CameraShadowPeers.erase(camera);
         for (auto entry = CameraShadowPeers.begin(); entry != CameraShadowPeers.end();) {
             if (entry->second == camera) entry = CameraShadowPeers.erase(entry);
@@ -2551,11 +2953,172 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Clears the selected camera and finishes its optional toon composition before any 2D draw.
+    /// Retires registry ownership before a camera can be destroyed or reused at the same address.
+    void Win32RenderManager3D::ReleaseCameraColorCache(ICamera* camera) {
+        ComposedFrame.Invalidate();
+        auto found=ColorLayerTargets.find(camera);
+        if (found!=ColorLayerTargets.end()) {
+            auto* target=found->second;
+            ColorLayerBytes-=uint64_t(target->get_Width())*target->get_Height()*(ColorCacheHdr?12:8);
+            RenderManager2DBridge->ReleaseTexture(target);
+            ColorLayerTargets.erase(found);
+        }
+        ColorLayerRevisions.erase(camera);
+    }
+
+    /// Resolves the current renderable output only for the duration of a same-format GPU copy.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> Win32RenderManager3D::GetCompositionOutput() {
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        OutputBootstrap->GetRenderTargetView()->GetResource(&resource);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        const HRESULT result = resource.As(&texture);
+        if (FAILED(result)) throw std::runtime_error("Final composition output is not a 2D texture.");
+        return texture;
+    }
+
+    /// Accepts explicitly invalidated layers plus empty passes; direct content and asynchronous/effect passes must render normally.
+    bool Win32RenderManager3D::BuildCompositionKey(List<ICamera*>* cameras, std::vector<uint64_t>& key) {
+        key.clear();
+        if (OutputBootstrap != &Bootstrap || OutputBootstrap->GetSampleCount() != 1
+            || !PipelinePrepared || !RenderManager2DBridge->IsPipelineReady() || SceneSsgi || SceneInk) return false;
+#ifdef HELENGINE_VOXEL_GI
+        if (SceneGi) return false;
+#endif
+#ifdef HELENGINE_LIGHTMAP
+        if (SceneLightmap) return false;
+#endif
+        key.push_back(OutputBootstrap->GetWidth()); key.push_back(OutputBootstrap->GetHeight());
+        key.push_back(OutputBootstrap->IsHdrOutput());
+        key.push_back(std::bit_cast<uint32_t>(OutputBootstrap->GetSdrWhiteScale()));
+        key.push_back(static_cast<uint64_t>(AlphaMode)); key.push_back(static_cast<uint64_t>(OverlayBackground));
+        int retainedPasses = 0;
+        for (int32_t index = 0; index < cameras->Count(); ++index) {
+            auto* camera = (*cameras)[index];
+            if (!camera || !camera->get_Parent() || !camera->get_Parent()->get_IsHierarchyEnabled()) continue;
+            if (camera->get_RenderTarget()) return false;
+            if (!IsCameraVisibleInWindow(camera, get_RenderWindowHandle())) continue;
+            if (CameraToonPasses.count(camera) || CameraTemporalPasses.count(camera)
+                || CameraCropSources.count(camera) || CameraDepthOccluders.count(camera)) return false;
+            auto* settings = camera->get_RenderSettings();
+            auto* queue2D = camera->get_RenderQueue2D();
+            const int count2D = queue2D ? queue2D->get_Count() : 0;
+            const int count3D = camera->get_RenderQueue3D()->get_Count();
+            auto* environment = camera->get_Parent()->get_OwnerCore()->get_UiEnvironment();
+            const int64_t environmentRevision = environment ? environment->get_Revision() : 0;
+            const bool retained = settings && settings->get_CacheIsolatedColorLayer();
+            key.push_back(reinterpret_cast<uintptr_t>(camera));
+            key.push_back(camera->get_LayerMask()); key.push_back(camera->get_CameraDrawOrder());
+            key.push_back(count2D); key.push_back(count3D); key.push_back(environmentRevision);
+            key.push_back(retained ? 1 : 0);
+            if (retained) {
+                if (settings->get_AutomaticUiInvalidation() ? count3D != 0 : !camera->get_ClearSettings().get_ClearDepthEnabled()) return false;
+                // A pass that does not fit an individual image can still publish its completed direct draw.
+                // Readiness and exact pre/post keys guard the complete frame; no partial layer is promoted.
+                key.push_back(static_cast<uint64_t>(settings->get_ColorLayerRevision()));
+                key.push_back(settings->get_AutomaticUiInvalidation() ? 1 : 0);
+                ++retainedPasses;
+            } else if (count2D || count3D) return false;
+            // Empty passes can still clear color/depth. Their ordered identity and every clear parameter matter.
+            auto clear = camera->get_ClearSettings();
+            auto color = clear.get_ClearColor();
+            key.push_back(clear.get_ClearColorEnabled());
+            key.push_back(std::bit_cast<uint32_t>(color.X.ToSingle())); key.push_back(std::bit_cast<uint32_t>(color.Y.ToSingle()));
+            key.push_back(std::bit_cast<uint32_t>(color.Z.ToSingle())); key.push_back(std::bit_cast<uint32_t>(color.W.ToSingle()));
+            key.push_back(clear.get_ClearDepthEnabled()); key.push_back(std::bit_cast<uint32_t>(clear.get_ClearDepth()));
+            key.push_back(clear.get_ClearStencilEnabled()); key.push_back(clear.get_ClearStencil());
+            const auto viewport = ResolveViewport(camera);
+            key.push_back(std::bit_cast<uint32_t>(viewport.TopLeftX)); key.push_back(std::bit_cast<uint32_t>(viewport.TopLeftY));
+            key.push_back(std::bit_cast<uint32_t>(viewport.Width)); key.push_back(std::bit_cast<uint32_t>(viewport.Height));
+            key.push_back(std::bit_cast<uint32_t>(viewport.MinDepth)); key.push_back(std::bit_cast<uint32_t>(viewport.MaxDepth));
+        }
+        return retainedPasses > 0;
+    }
+
+    /// Retains explicit independent SDR/HDR, single-sample passes; unsupported output modes stay lossless and direct.
+    bool Win32RenderManager3D::RenderCachedColorLayer(ICamera* camera, bool firstCamera) {
+#if !__has_include("RenderCommandListBuilder2D.hpp")
+        // The legacy immediate text path may use destination-dependent RGB coverage.
+        // Retention is supported only by the alpha-coverage command pipeline.
+        return false;
+#endif
+        auto* settings=camera->get_RenderSettings();
+        if (!settings || !settings->get_CacheIsolatedColorLayer() || OutputBootstrap!=&Bootstrap
+            || OutputBootstrap->GetSampleCount()!=1
+            || (settings->get_AutomaticUiInvalidation() ? camera->get_RenderQueue3D()->get_Count()!=0
+                : !camera->get_ClearSettings().get_ClearDepthEnabled())
+            || CameraToonPasses.count(camera) || CameraTemporalPasses.count(camera)
+            || SceneSsgi || !PipelinePrepared || !RenderManager2DBridge->IsPipelineReady()) {
+            ReleaseCameraColorCache(camera);return false;
+        }
+        const int width=OutputBootstrap->GetWidth(),height=OutputBootstrap->GetHeight();
+        if(width<=0 || height<=0) return false;
+        auto found=ColorLayerTargets.find(camera);
+        if(found!=ColorLayerTargets.end() && (found->second->get_Width()!=width || found->second->get_Height()!=height)) {
+            ReleaseCameraColorCache(camera);found=ColorLayerTargets.end();
+        }
+        if(found==ColorLayerTargets.end()) {
+            const uint64_t bytes=uint64_t(width)*height*(ColorCacheHdr?12:8);
+            const uint64_t available=64ull*1024*1024-CompositionReserveBytes;
+            if(bytes>available || ColorLayerBytes>available-bytes) return false;
+            auto* target=RenderManager2DBridge->CreateCameraTarget(width,height,false,ColorCacheHdr);
+            ColorLayerTargets.emplace(camera,target);ColorLayerBytes+=bytes;
+            found=ColorLayerTargets.find(camera);
+        }
+        auto* target=found->second;
+        auto* environment=camera->get_Parent()->get_OwnerCore()->get_UiEnvironment();
+        // CacheIsolatedColorLayer requires the owner to advance ColorLayerRevision for every visual change.
+        // Automatic UI invalidation supplies the same contract for built-in components, including membership
+        // and transforms. Reading queue Version here sorts every drawable on a cache hit; RenderCamera
+        // prepares that ordering when the retained image actually needs refreshing.
+        const std::array<int64_t,3> currentRevision{settings->get_ColorLayerRevision(),
+            environment?environment->get_Revision():0,settings->get_AutomaticUiInvalidation()?1:0};
+        auto revision=ColorLayerRevisions.find(camera);
+        if(revision==ColorLayerRevisions.end() || revision->second!=currentRevision) {
+            ActiveRenderTarget=RenderManager2DBridge->SelectCameraTarget(target);
+            auto* context=Bootstrap.GetDeviceContext();
+            ID3D11ShaderResourceView* empty=nullptr;context->PSSetShaderResources(0,1,&empty);
+            const float transparent[4]={0,0,0,0};context->ClearRenderTargetView(ActiveRenderTarget->TargetView.Get(),transparent);
+            bool rendered=false;
+            try {
+                rendered=RenderCamera(camera,false);
+                context->OMSetRenderTargets(0,nullptr,nullptr);
+            } catch(...) {
+                context->OMSetRenderTargets(0,nullptr,nullptr);
+                ActiveRenderTarget=nullptr;RenderManager2DBridge->SelectCameraTarget(nullptr);
+                ColorLayerRevisions.erase(camera);throw;
+            }
+            ActiveRenderTarget=nullptr;RenderManager2DBridge->SelectCameraTarget(nullptr);
+            if (!rendered || !OutputReadiness.IsComplete()) {
+                // RenderCamera can finish its traversal while an asynchronous shader is still unavailable.
+                // Such a partial layer must be retried, never promoted into either level of retained color.
+                ColorLayerRevisions.erase(camera);
+                return false;
+            }
+            // Keep the pre-render revision: any mutation during the pass requires another refresh.
+            ColorLayerRevisions[camera]=currentRevision;
+        }
+        if(firstCamera) {
+            auto clear=camera->get_ClearSettings();
+            auto color=clear.get_ClearColorEnabled()?clear.get_ClearColor():float4(0,0,0,1);
+            ClearBackBuffer(color.X.ToSingle(),color.Y.ToSingle(),color.Z.ToSingle(),color.W.ToSingle());
+        }
+        auto clear=camera->get_ClearSettings();UINT flags=0;
+        if(clear.get_ClearDepthEnabled())flags|=D3D11_CLEAR_DEPTH;
+        if(clear.get_ClearStencilEnabled())flags|=D3D11_CLEAR_STENCIL;
+        if(flags)Bootstrap.GetDeviceContext()->ClearDepthStencilView(OutputBootstrap->GetDepthStencilView(),flags,clear.get_ClearDepth(),clear.get_ClearStencil());
+        const bool composed=RenderManager2DBridge->CompositeColorLayer(target);
+        OutputReadiness.ObservePass(composed);return composed;
+    }
+
     bool Win32RenderManager3D::RenderCamera(ICamera* camera, bool clearColorBuffer) {
 #ifdef HELENGINE_LIGHTMAP
         CurrentLightmapCamera=camera;Win32SceneLightmap::Unbind(Bootstrap.GetDeviceContext());
 #endif
         HELENGINE_TRACY_ZONE_N("D3D11.RenderCamera");
+        HELENGINE_TRACY_GPU_ZONE_N("D3D11.RenderCamera");
+        HELENGINE_TRACY_DETAIL_GPU("Camera/output=" + camera->get_OutputWindowTag().raw()
+            + "/layer=" + std::to_string(camera->get_LayerMask())
+            + "/order=" + std::to_string(camera->get_CameraDrawOrder()));
 #ifdef HELENGINE_VOXEL_GI
         const bool debugMain=SceneGi && SceneGi->IsDebugSpheresEnabled() && camera==GiDebugMainCamera;
         const bool debugGlass=SceneGi && SceneGi->IsDebugSpheresEnabled() && camera==GiDebugGlassCamera;
@@ -2569,11 +3132,27 @@ PSInput VSMain(VSInput input) {
         Win32CameraToonPass* toonPass=toonRegistration!=CameraToonPasses.end() ? toonRegistration->second.get() : nullptr;
         const bool sharedReceiver=SceneSsgi && (camera==SsgiFirstCamera || camera==SsgiSecondCamera);
         Win32SceneSsgi::ClearBindings(Bootstrap.GetDeviceContext());
-        ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
-        ID3D11RenderTargetView* renderTargetView = OutputBootstrap->GetRenderTargetView();
-        ID3D11DepthStencilView* depthStencilView = OutputBootstrap->GetDepthStencilView();
 
-        context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
+        // Empty outputs own one complete fallback clear; skip the normal color/depth clears.
+        // GI diagnostics still render their dedicated content even with an empty scene mask.
+        bool emptyOutput = camera->get_LayerMask() == 0 && !ActiveRenderTarget;
+#ifdef HELENGINE_VOXEL_GI
+        emptyOutput = emptyOutput && !debugMain && !debugGlass;
+#endif
+        if (emptyOutput) {
+            HELENGINE_TRACY_ZONE_N("Camera.EmptyOutput"); HELENGINE_TRACY_GPU_ZONE_N("Camera.EmptyOutput");
+            ClearBackBuffer(0.0f, 0.0f, 0.0f, AlphaMode == Win32RenderAlphaMode::Premultiplied ? 0.0f : 1.0f);
+            OutputReadiness.ObservePass(RenderManager2DBridge->IsPipelineReady());
+            return true;
+        }
+        ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
+        ID3D11RenderTargetView* renderTargetView = ActiveRenderTarget ? ActiveRenderTarget->TargetView.Get() : OutputBootstrap->GetRenderTargetView();
+        ID3D11DepthStencilView* depthStencilView = ActiveRenderTarget ? ActiveRenderTarget->DepthView.Get() : OutputBootstrap->GetDepthStencilView();
+
+        {
+            HELENGINE_TRACY_DETAIL_GPU("Output.BindRenderTargets");
+            context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
+        }
 
         CameraClearSettings clearSettings = camera->get_ClearSettings();
         bool shouldClearColor=clearColorBuffer;
@@ -2581,14 +3160,19 @@ PSInput VSMain(VSInput input) {
         shouldClearColor=shouldClearColor || debugMain;
 #endif
         if (shouldClearColor) {
-            float4 clearColor = clearSettings.get_ClearColorEnabled() ? clearSettings.get_ClearColor() : float4(0.0f, 0.0f, 0.0f, 1.0f);
+            HELENGINE_TRACY_ZONE_N("Camera.ClearColor"); HELENGINE_TRACY_GPU_ZONE_N("Camera.ClearColor");
+            // A cropped pass can be first in its output; preserve the source presentation's clear alpha.
+            const auto cropSource = CameraCropSources.find(camera);
+            CameraClearSettings colorSettings = cropSource == CameraCropSources.end()
+                ? clearSettings : cropSource->second->get_ClearSettings();
+            float4 clearColor = colorSettings.get_ClearColorEnabled() ? colorSettings.get_ClearColor() : float4(0.0f, 0.0f, 0.0f, 1.0f);
 #ifdef HELENGINE_VOXEL_GI
             if(debugMain) clearColor=float4(0.08f,0.08f,0.08f,1);
 #endif
             if(indirectOnly || (sharedReceiver && SsgiIndirectOnly)) clearColor=float4(0,0,0,clearColor.W);
-            if(OutputBootstrap->IsHdrOutput()) clearColor=float4(DirectX11OutputColorState::DecodeSrgb(clearColor.X.ToSingle()),DirectX11OutputColorState::DecodeSrgb(clearColor.Y.ToSingle()),DirectX11OutputColorState::DecodeSrgb(clearColor.Z.ToSingle()),clearColor.W);
+            if(ActiveRenderTarget?ActiveRenderTarget->LinearHdrColor:OutputBootstrap->IsHdrOutput()) clearColor=float4(DirectX11OutputColorState::DecodeSrgb(clearColor.X.ToSingle()),DirectX11OutputColorState::DecodeSrgb(clearColor.Y.ToSingle()),DirectX11OutputColorState::DecodeSrgb(clearColor.Z.ToSingle()),clearColor.W);
             const float clearColorValues[] = { clearColor.X.ToSingle(), clearColor.Y.ToSingle(), clearColor.Z.ToSingle(), clearColor.W.ToSingle() };
-            if (AlphaMode == Win32RenderAlphaMode::Premultiplied) {
+            if (ActiveRenderTarget || AlphaMode == Win32RenderAlphaMode::Premultiplied) {
                 float4 premultipliedClearColor = ResolvePremultipliedClearColor(clearColor);
 #ifdef HELENGINE_VOXEL_GI
                 if(debugMain) premultipliedClearColor=clearColor;
@@ -2609,6 +3193,7 @@ PSInput VSMain(VSInput input) {
             clearFlags |= D3D11_CLEAR_STENCIL;
         }
         if (clearFlags != 0 && depthStencilView != nullptr) {
+            HELENGINE_TRACY_ZONE_N("Camera.ClearDepth"); HELENGINE_TRACY_GPU_ZONE_N("Camera.ClearDepth");
             context->ClearDepthStencilView(depthStencilView, clearFlags, clearSettings.get_ClearDepth(), clearSettings.get_ClearStencil());
         }
 
@@ -2625,6 +3210,20 @@ PSInput VSMain(VSInput input) {
         }
 #endif
 
+        // A UI-only pass still performs its authored clears and normal 2D rendering,
+        // but needs no 3D camera constants, light snapshots or material preparation.
+        bool uiOnly = PipelinePrepared && !toonPass && !SceneSsgi && !SceneInk
+            && CameraTemporalPasses.count(camera)==0
+            && camera->get_RenderQueue3D()->get_Count()==0;
+#ifdef HELENGINE_VOXEL_GI
+        uiOnly = uiOnly && !SceneGi;
+#endif
+        if(uiOnly) {
+            RenderManager2DBridge->RenderCamera(camera);
+            OutputReadiness.ObservePass(RenderManager2DBridge->IsPipelineReady());
+            return true;
+        }
+
         const bool toonReady=(toonPass==nullptr || toonPass->TryPrepare()) && (!sharedReceiver || LastSsgiUpdateSeconds==SsgiOwner->get_TotalElapsedSeconds());
         if(!PipelinePrepared || !toonReady) {
             OutputReadiness.ObservePass(false);
@@ -2637,7 +3236,7 @@ PSInput VSMain(VSInput input) {
         ID3D11Buffer* transformBuffer = TransformBuffer.Get();
         context->VSSetConstantBuffers(0, 1, &transformBuffer);
         context->PSSetConstantBuffers(0, 1, &transformBuffer);
-        MaterialRasterizers.Bind(context, D3D11_CULL_NONE, OutputBootstrap->GetSampleCount() == 4);
+        MaterialRasterizers.Bind(context, D3D11_CULL_NONE, (!ActiveRenderTarget && OutputBootstrap->GetSampleCount() == 4));
         context->OMSetDepthStencilState(DepthStencilState.Get(), 0);
 
         const D3D11_VIEWPORT viewport = ResolveViewport(camera);
@@ -2677,7 +3276,7 @@ PSInput VSMain(VSInput input) {
         float4x4::CreatePerspectiveFieldOfView__out4(CameraFieldOfViewRadians, aspectRatio, nearPlaneDistance, farPlaneDistance, projection);
         float4x4::Multiply__ref0_ref1_out2(view, projection, CurrentViewProjection);
 
-        std::vector<LightComponent*> visibleLights = SceneInk && (camera==InkFirstCamera || camera==InkSecondCamera) ? SnapshotInkLights() : SnapshotVisibleLights(camera);
+        std::vector<LightComponent*> visibleLights = UsesSceneInk(camera) ? SnapshotInkLights() : SnapshotVisibleLights(camera);
         if (!HasWrittenRenderSnapshot) {
             AppendRenderDiagnosticsLine("3d.visible_lights=" + std::to_string(visibleLights.size()));
         }
@@ -2685,10 +3284,10 @@ PSInput VSMain(VSInput input) {
         PrepareShadowState(camera, visibleLights);
         context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
         context->RSSetViewports(1, &viewport);
-        MaterialRasterizers.Bind(context, D3D11_CULL_NONE, OutputBootstrap->GetSampleCount() == 4);
+        MaterialRasterizers.Bind(context, D3D11_CULL_NONE, (!ActiveRenderTarget && OutputBootstrap->GetSampleCount() == 4));
         context->OMSetDepthStencilState(DepthStencilState.Get(), 0);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (AlphaMode == Win32RenderAlphaMode::Premultiplied) {
+        if (ActiveRenderTarget || AlphaMode == Win32RenderAlphaMode::Premultiplied) {
             RenderManager2DBridge->BindPremultipliedDestinationBlendState();
         }
 
@@ -2709,7 +3308,27 @@ PSInput VSMain(VSInput input) {
         }
 
         IRenderQueue3D* renderQueue = camera->get_RenderQueue3D();
-
+        const ::float4x4 unjitteredViewProjection=CurrentViewProjection;
+        Win32CameraTemporalPass* temporal=nullptr;
+        const auto temporalRegistration=CameraTemporalPasses.find(camera);
+        if(toonPass && temporalRegistration!=CameraTemporalPasses.end() && Bootstrap.GetDlssMode()!=0 && Bootstrap.GetDlss().IsAvailable()) {
+            auto* candidate=temporalRegistration->second.get();
+            if(candidate->Prepare(Bootstrap.GetDlss(),Bootstrap.GetDlssMode(),static_cast<UINT>(std::ceil(viewport.Width)),static_cast<UINT>(std::ceil(viewport.Height)),Bootstrap.GetDynamicResolutionScale())) {
+                temporal=candidate;const auto& bounds=temporal->GetSettings();
+                const double outputWidth=std::ceil(viewport.Width),outputHeight=std::ceil(viewport.Height);
+                // A shared scalar produces independently rounded integer extents. Half-pixel intervals preserve valid odd-size SDK ranges.
+                const double minimum=std::max((bounds.renderWidthMin-0.5)/outputWidth,(bounds.renderHeightMin-0.5)/outputHeight);
+                const double maximum=std::min(1.0,std::min((bounds.renderWidthMax+0.499999)/outputWidth,(bounds.renderHeightMax+0.499999)/outputHeight));
+                const double optimal=std::clamp(std::min(bounds.optimalRenderWidth/outputWidth,bounds.optimalRenderHeight/outputHeight),minimum,maximum);
+                Bootstrap.RegisterDlssScaleBounds(CameraTemporalIds.at(camera),minimum,maximum,optimal);
+                const auto jitter=temporal->GetJitter();const auto internal=temporal->Viewport();
+                auto jitteredProjection=projection;jitteredProjection.M31-=2.0f*jitter.x/internal.Width;jitteredProjection.M32+=2.0f*jitter.y/internal.Height;
+                float4x4::Multiply__ref0_ref1_out2(view,jitteredProjection,CurrentViewProjection);
+                temporal->BeginColor(context);ActiveTemporalPass=temporal;NativeResolutionPass=false;
+            }
+        }
+        const auto geometryViewport=temporal?temporal->Viewport():viewport;
+        const bool simpleForward=toonPass && toonPass->IsSimpleForward() && !temporal;
         if (toonPass != nullptr) {
             if (!HasWrittenRenderSnapshot) {
                 AppendRenderDiagnosticsLine("3d.camera_toon active=1 viewport=" + std::to_string(viewport.TopLeftX) + ","
@@ -2718,17 +3337,22 @@ PSInput VSMain(VSInput input) {
             }
             // Native UI and ink share b13 across separate shader passes; each camera starts with ink disabled.
             Win32SceneInk::Unbind(context);
-            toonPass->Begin(context, viewport, OutputBootstrap->GetSampleCount(), static_cast<float>(nearPlaneDistance.ToDouble()), static_cast<float>(farPlaneDistance.ToDouble()));
+            if(simpleForward) toonPass->BeginForward(context,renderTargetView,depthStencilView,viewport,OutputBootstrap->IsHdrOutput());
+            else toonPass->Begin(context, geometryViewport, temporal?1:OutputBootstrap->GetSampleCount(), static_cast<float>(nearPlaneDistance.ToDouble()), static_cast<float>(farPlaneDistance.ToDouble()),false,temporal?std::min(1.0f,std::min(geometryViewport.Width/viewport.Width,geometryViewport.Height/viewport.Height)):1.0f);
         }
         if (renderQueue != nullptr) {
+            // The depth-only slab uses this camera's projection and target, so color composition order cannot put embedded objects on top.
+            if(toonPass) RenderCameraDepthOccluder(camera);
             HELENGINE_TRACY_ZONE_N("Render.ExtractAndBuild");
             ActiveToonPass = toonPass;SsgiReceiverActive=sharedReceiver;
             if(SceneSsgi && !sharedReceiver) Win32SceneSsgi::ClearBindings(context);
             try {
+                BeginStaticDrawables(camera,0);
                 if(auto* orderedQueue=dynamic_cast<RenderList3D*>(renderQueue)) orderedQueue->VisitCameraOrdered(this,camera);
                 else renderQueue->VisitOrdered(this);
+                EndStaticDrawables();
             } catch (...) {
-                ActiveToonPass = nullptr;SsgiReceiverActive=false;Win32SceneSsgi::ClearBindings(context);
+                ActiveStaticQueue=nullptr;ActiveToonPass = nullptr;SsgiReceiverActive=false;Win32SceneSsgi::ClearBindings(context);
                 throw;
             }
             ActiveToonPass = nullptr;SsgiReceiverActive=false;
@@ -2738,13 +3362,57 @@ PSInput VSMain(VSInput input) {
 #ifdef HELENGINE_VOXEL_GI
             if(indirectOnly) SceneGi->Bind(context);
 #endif
-            toonPass->Composite(context, renderTargetView, depthStencilView, viewport, indirectOnly);
+            if(simpleForward) toonPass->EndForward(context);
+            else toonPass->Composite(context, temporal?temporal->GetColorTarget():renderTargetView, temporal?nullptr:depthStencilView, geometryViewport, indirectOnly, temporal!=nullptr,OutputBootstrap->IsHdrOutput());
 #ifdef HELENGINE_VOXEL_GI
             if(indirectOnly) {ID3D11Buffer* buffer=nullptr;ID3D11ShaderResourceView* view=nullptr;context->PSSetConstantBuffers(9,1,&buffer);context->PSSetShaderResources(17,1,&view);}
 #endif
             Win32SceneSsgi::ClearBindings(context);
         }
 
+        if(temporal) {
+            CurrentViewProjection=unjitteredViewProjection;
+            temporal->BeginMotion(context,StoreMatrix(unjitteredViewProjection));TemporalMotionPass=true;ActiveToonPass=toonPass;
+            try {
+                BeginStaticDrawables(camera,TemporalMotionPass?1:2);
+                if(renderQueue) {if(auto* ordered=dynamic_cast<RenderList3D*>(renderQueue)) ordered->VisitCameraOrdered(this,camera);else renderQueue->VisitOrdered(this);}
+                EndStaticDrawables();
+            } catch(...) {ActiveStaticQueue=nullptr;TemporalMotionPass=false;ActiveTemporalPass=nullptr;ActiveToonPass=nullptr;throw;}
+            TemporalMotionPass=false;ActiveToonPass=nullptr;
+            sl::Constants constants{};const auto nativeProjection=StoreMatrix(projection);std::memcpy(&constants.cameraViewToClip,&nativeProjection,sizeof(nativeProjection));
+            DirectX::XMFLOAT4X4 inverseProjection;DirectX::XMStoreFloat4x4(&inverseProjection,DirectX::XMMatrixInverse(nullptr,DirectX::XMLoadFloat4x4(&nativeProjection)));std::memcpy(&constants.clipToCameraView,&inverseProjection,sizeof(inverseProjection));
+            DirectX::XMFLOAT4X4 identity;DirectX::XMStoreFloat4x4(&identity,DirectX::XMMatrixIdentity());std::memcpy(&constants.clipToLensClip,&identity,sizeof(identity));
+            const auto right=float4::RotateVector(float3(1,0,0),cameraOrientation);
+            constants.cameraPos={cameraPosition.X.ToSingle(),cameraPosition.Y.ToSingle(),cameraPosition.Z.ToSingle()};constants.cameraUp={cameraUp.X.ToSingle(),cameraUp.Y.ToSingle(),cameraUp.Z.ToSingle()};constants.cameraRight={right.X.ToSingle(),right.Y.ToSingle(),right.Z.ToSingle()};constants.cameraFwd={cameraForward.X.ToSingle(),cameraForward.Y.ToSingle(),cameraForward.Z.ToSingle()};
+            constants.cameraNear=static_cast<float>(nearPlaneDistance.ToDouble());constants.cameraFar=static_cast<float>(farPlaneDistance.ToDouble());constants.cameraFOV=static_cast<float>(CameraFieldOfViewRadians.ToDouble());constants.cameraAspectRatio=aspectRatio;
+            if(!temporal->Evaluate(Bootstrap.GetDlss(),CameraTemporalIds.at(camera),context,constants)) {ActiveTemporalPass=nullptr;DlssEvaluated=false;return RenderCamera(camera,false);}
+            DlssEvaluated=true;const auto& effects=toonPass->GetEffects();temporal->Present(context,renderTargetView,viewport,OutputBootstrap->IsHdrOutput(),effects.OutputExposure(OutputBootstrap->IsHdrOutput()),effects.ToneMappingEnabled,toonPass->GetDisplayLut());
+            Win32SceneInk::Unbind(context);
+            if (!temporal->IsMotionDebugEnabled()) {
+            // Retain the color-pass view before Begin switches this camera to its separately cached native targets.
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nativeOcclusionDepth=toonPass->GetDepthView();
+            toonPass->Begin(context,viewport,1,static_cast<float>(nearPlaneDistance.ToDouble()),static_cast<float>(farPlaneDistance.ToDouble()),true);
+            temporal->SeedNativeDepth(context,toonPass->GetDepthTarget(),nativeOcclusionDepth.Get());
+            NativeResolutionPass=true;ActiveToonPass=toonPass;
+            try {
+                BeginStaticDrawables(camera,TemporalMotionPass?1:2);
+                if(renderQueue) {if(auto* ordered=dynamic_cast<RenderList3D*>(renderQueue)) ordered->VisitCameraOrdered(this,camera);else renderQueue->VisitOrdered(this);}
+                EndStaticDrawables();
+            } catch(...) {ActiveStaticQueue=nullptr;NativeResolutionPass=false;ActiveTemporalPass=nullptr;ActiveToonPass=nullptr;throw;}
+            NativeResolutionPass=false;ActiveTemporalPass=nullptr;ActiveToonPass=nullptr;
+            toonPass->Composite(context,renderTargetView,depthStencilView,viewport,indirectOnly);
+            } else { ActiveTemporalPass=nullptr; ActiveToonPass=nullptr; }
+        }
+        if (toonPass && CameraCropSources.find(camera) == CameraCropSources.end() && (OutputBootstrap == &Bootstrap || camera == InkSecondCamera)) {
+            const ::int4 dimensions(static_cast<int>(std::ceil(geometryViewport.Width)), static_cast<int>(std::ceil(geometryViewport.Height)),
+                static_cast<int>(std::ceil(viewport.Width)), static_cast<int>(std::ceil(viewport.Height)));
+            if (dimensions.X != SceneRenderResolution.X || dimensions.Y != SceneRenderResolution.Y || dimensions.Z != SceneRenderResolution.Z || dimensions.W != SceneRenderResolution.W) {
+                AppendRenderDiagnosticsLine("dlss.scene internal="+std::to_string(dimensions.X)+"x"+std::to_string(dimensions.Y)
+                    +" output="+std::to_string(dimensions.Z)+"x"+std::to_string(dimensions.W)+" status="+std::to_string(GetDlssStatus())
+                    +" reason="+Bootstrap.GetDlss().GetUnavailableReason());
+            }
+            SceneRenderResolution = dimensions;
+        }
         Win32SceneInk::Unbind(context);
         RenderManager2DBridge->RenderCamera(camera);
         OutputReadiness.ObservePass(RenderManager2DBridge->IsPipelineReady());
@@ -2753,6 +3421,7 @@ PSInput VSMain(VSInput input) {
 
     /// Copies the currently visible authored lights relevant to one camera into a render-ready list.
     std::vector<LightComponent*> Win32RenderManager3D::SnapshotVisibleLights(ICamera* camera) const {
+        auto source=CameraCropSources.find(camera); if(source!=CameraCropSources.end()) camera=source->second;
         if (camera == nullptr) {
             throw new ArgumentNullException("camera");
         }
@@ -2794,6 +3463,7 @@ PSInput VSMain(VSInput input) {
 
     /// Uploads the packed forward-light constant buffer used by built-in forward scene shaders.
     void Win32RenderManager3D::PrepareForwardLightState(const std::vector<LightComponent*>& lights) {
+        HELENGINE_TRACY_DETAIL_GPU("Lights.PrepareForward");
 
         constexpr int32_t AmbientLightTypeValue = 3;
 
@@ -2899,12 +3569,13 @@ PSInput VSMain(VSInput input) {
 
     /// Uploads the packed shadow constant buffer and bindings for the active directional shadow light.
     void Win32RenderManager3D::PrepareShadowState(ICamera* camera, const std::vector<LightComponent*>& lights) {
+        HELENGINE_TRACY_DETAIL_GPU("Shadows.Prepare");
         if (camera == nullptr) {
             throw new ArgumentNullException("camera");
         }
 
 
-        const bool inkReceiver=SceneInk && (camera==InkFirstCamera || camera==InkSecondCamera);
+        const bool inkReceiver=UsesSceneInk(camera);
         if(inkReceiver) camera=InkFirstCamera;
         DirectionalLightComponent* light = FindPrimaryDirectionalShadowLight(lights);
         bool localReceiver=false;
@@ -3636,7 +4307,7 @@ PSInput VSMain(VSInput input) {
             if(mode==D3D11_CULL_FRONT) mode=D3D11_CULL_BACK;
             else if(mode==D3D11_CULL_BACK) mode=D3D11_CULL_FRONT;
         }
-        MaterialRasterizers.Bind(Bootstrap.GetDeviceContext(), mode, OutputBootstrap->GetSampleCount() == 4);
+        MaterialRasterizers.Bind(Bootstrap.GetDeviceContext(), mode, (!ActiveRenderTarget && OutputBootstrap->GetSampleCount() == 4));
     }
 
     /// <summary>Binds fixed-function scene output using the existing material render-state contract.</summary>
@@ -3654,10 +4325,17 @@ PSInput VSMain(VSInput input) {
         }
         MaterialOutputs.Bind(Bootstrap.GetDeviceContext(),alphaBlend,depthTest,depthWrite,ActiveToonPass!=nullptr,
             ActiveToonPass==nullptr || ActiveToonPass->WritesAuxiliaryContours(material));
+        if(DepthOccluderActive) {
+            MaterialOutputs.Bind(Bootstrap.GetDeviceContext(),false,true,true,false,true);
+            Bootstrap.GetDeviceContext()->OMSetBlendState(DepthOccluderBlend.Get(),nullptr,0xFFFFFFFFu);
+            // Registered occluders are opaque: rasterize depth without running their material pixel shader.
+            Bootstrap.GetDeviceContext()->PSSetShader(nullptr,nullptr,0);
+        }
     }
 
     /// Applies the shader and resource bindings for one runtime material.
-    void Win32RenderManager3D::ApplyMaterial(RuntimeMaterial* material) {
+    void Win32RenderManager3D::ApplyMaterial(RuntimeMaterial* material, bool bindShader) {
+        HELENGINE_TRACY_DETAIL_CPU("Material.Apply");
         if (material == nullptr) {
             throw new ArgumentNullException("material");
         }
@@ -3687,9 +4365,14 @@ PSInput VSMain(VSInput input) {
 
         ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
         Win32ShaderResource* shaderResource = shaderResourceIt->second.get();
-        context->IASetInputLayout(shaderResource->InputLayout.Get());
-        context->VSSetShader(shaderResource->VertexShader.Get(), nullptr, 0);
-        context->PSSetShader(shaderResource->PixelShader.Get(), nullptr, 0);
+        // Camera-owned geometry and motion passes supply their final shaders before drawing.
+        // Resource bindings and validation remain identical for both ownership paths.
+        if (bindShader) {
+            HELENGINE_TRACY_DETAIL_CPU("Material.BindShader");
+            context->IASetInputLayout(shaderResource->InputLayout.Get());
+            context->VSSetShader(shaderResource->VertexShader.Get(), nullptr, 0);
+            context->PSSetShader(shaderResource->PixelShader.Get(), nullptr, 0);
+        }
 
         ID3D11Buffer* transformBuffer = TransformBuffer.Get();
         context->VSSetConstantBuffers(0, 1, &transformBuffer);
@@ -3714,9 +4397,11 @@ PSInput VSMain(VSInput input) {
         if (layout != nullptr) {
             const auto& prepared=GetPreparedMaterial(shaderRuntimeMaterial);
             BindMaterialConstantBuffers(prepared);
+            // Native painting/layer shaders own b13; do not inherit the prior UI or another camera's output mode.
+            if(materialId=="helengine.painting.face" || materialId=="helengine.texture.layer") RenderManager2DBridge->BindOutputEncoding();
             auto* textureBindings = layout->get_TextureBindings();
             if (textureBindings != nullptr && textureBindings->get_Length() > 0) {
-                BindMaterialTextures(prepared);
+                BindMaterialTextures(prepared,(materialId=="helengine.painting.face" || materialId=="helengine.texture.layer"), material->get_TextureSampling());
             } else {
                 ID3D11ShaderResourceView* nullResourceView = nullptr;
                 context->PSSetShaderResources(0, 1, &nullResourceView);
@@ -3728,6 +4413,7 @@ PSInput VSMain(VSInput input) {
 
     /// Binds already uploaded immutable constants or clears explicit missing bindings, leaving frame/object slots untouched.
     void Win32RenderManager3D::BindMaterialConstantBuffers(const DirectX11PreparedMaterial& material) {
+        HELENGINE_TRACY_DETAIL_CPU("Material.BindConstants");
         auto* context=Bootstrap.GetDeviceContext();
         for(const auto& binding:material.Constants) {
             ID3D11Buffer* buffer=binding.Buffer?binding.Buffer->Get():nullptr;
@@ -3739,6 +4425,7 @@ PSInput VSMain(VSInput input) {
     /// Resolves authored values only on a cache miss and keeps GPU-content ownership transactional across failures.
     const DirectX11PreparedMaterial& Win32RenderManager3D::GetPreparedMaterial(ShaderRuntimeMaterial* material) {
         if(const auto* retained=PreparedMaterials.Read(material))return *retained;
+        HELENGINE_TRACY_DETAIL_CPU("Material.CacheMiss");
         auto* layout=material->get_Layout();
         if(!layout || !material->get_Properties())throw std::invalid_argument("Cannot prepare a disposed Windows material.");
         try {
@@ -3760,6 +4447,7 @@ PSInput VSMain(VSInput input) {
                 std::unique_ptr<Array<uint8_t>> data(resolved);
                 DirectX11PreparedMaterial::Constant value{binding->get_Slot(),{}};
                 if (assigned && data && data->Length > 0) {
+                    if(value.Slot==3 && data->Length==16){std::memcpy(replacement.StaticBaseColor,data->Data,16);replacement.HasStaticBaseColor=true;}
                     value.Buffer = GetOrCreateMaterialConstantBuffer(value.Slot, {data->Data, static_cast<size_t>(data->Length)});
                     if (!HasWrittenRenderSnapshot) {
                         AppendRenderDiagnosticsLine("3d.material_cb bind name=" + bindingName
@@ -3821,12 +4509,10 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Binds the resolved runtime material textures to the pixel shader slots consumed by the Windows forward path.
-    void Win32RenderManager3D::BindMaterialTextures(const DirectX11PreparedMaterial& material) {
+    void Win32RenderManager3D::BindMaterialTextures(const DirectX11PreparedMaterial& material,bool painting,MaterialTextureSampling sampling) {
+        HELENGINE_TRACY_DETAIL_CPU("Material.BindTextures");
         auto* context=Bootstrap.GetDeviceContext();
-        ID3D11ShaderResourceView* clearedShaderResources[ClearedMaterialTextureSlotCount]={};
-        ID3D11SamplerState* clearedSamplers[ClearedMaterialTextureSlotCount]={};
-        context->PSSetShaderResources(0,ClearedMaterialTextureSlotCount,clearedShaderResources);
-        context->PSSetSamplers(0,ClearedMaterialTextureSlotCount,clearedSamplers);
+        DirectX11MaterialTextureBatch batch;
 #if __has_include("StandardMaterialTextureBindingDefaults.hpp")
         RuntimeTexture* pixelTexture=RenderManager2DBridge->get_PixelTexture();
 #endif
@@ -3840,11 +4526,22 @@ PSInput VSMain(VSInput input) {
 #if __has_include("StandardMaterialTextureBindingDefaults.hpp")
             if(!resourceView && texture==pixelTexture && pixelTexture){EnsureWhiteTextureFallbackResource();resourceView=WhiteTextureFallbackShaderResourceView.Get();}
 #endif
-            context->PSSetShaderResources(static_cast<UINT>(binding.Slot),1,&resourceView);
-            ID3D11SamplerState* sampler=resourceView?TextureSamplerState.Get():nullptr;
-            context->PSSetSamplers(static_cast<UINT>(binding.Slot),1,&sampler);
+            ID3D11SamplerState* sampler=resourceView?(painting?PaintingSamplerState.Get():TextureSamplerState.Get()):nullptr;
+            if(resourceView && sampling!=MaterialTextureSampling::Default) {
+                const bool repeat=sampling==MaterialTextureSampling::RepeatAnisotropic16;
+                auto& selected=repeat?RepeatAnisotropicSampler:ClampAnisotropicSampler;
+                if(!selected) {
+                    D3D11_SAMPLER_DESC desc{};desc.Filter=D3D11_FILTER_ANISOTROPIC;desc.MaxAnisotropy=16;
+                    desc.AddressU=desc.AddressV=desc.AddressW=repeat?D3D11_TEXTURE_ADDRESS_WRAP:D3D11_TEXTURE_ADDRESS_CLAMP;
+                    desc.ComparisonFunc=D3D11_COMPARISON_NEVER;desc.MaxLOD=D3D11_FLOAT32_MAX;
+                    ThrowIfFailed(Bootstrap.GetDevice()->CreateSamplerState(&desc,&selected),"Create anisotropic layer sampler");
+                }
+                sampler=selected.Get();
+            }
+            batch.Set(binding.Slot, resourceView, sampler);
             if(!HasWrittenRenderSnapshot)AppendRenderDiagnosticsLine("3d.material_tex "+std::string(resourceView?"bind":"clear")+" name="+binding.Name+" unified_slot="+std::to_string(binding.UnifiedSlot)+" shader_slot="+std::to_string(binding.Slot));
         }
+        batch.Apply(context);
     }
 
     /// Resolves an uploaded shader resource view for one runtime texture.
@@ -3874,6 +4571,7 @@ PSInput VSMain(VSInput input) {
             D3D11_BUFFER_DESC description{};description.ByteWidth=static_cast<UINT>(data.size());description.Usage=D3D11_USAGE_IMMUTABLE;description.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             D3D11_SUBRESOURCE_DATA initial{};initial.pSysMem=data.data();
             Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+            HELENGINE_TRACY_DETAIL_CPU("Resource.CreateConstantBuffer/bytes=" + std::to_string(data.size()));
             ThrowIfFailed(Bootstrap.GetDevice()->CreateBuffer(&description,&initial,buffer.GetAddressOf()),"ID3D11Device::CreateBuffer failed for an immutable Windows material constant buffer.");
             created = true;
             return buffer;
@@ -3919,14 +4617,14 @@ PSInput VSMain(VSInput input) {
 
     /// Clears the back buffer to a solid fallback color when nothing else renders.
     void Win32RenderManager3D::ClearBackBuffer(float red, float green, float blue, float alpha) {
-        if(OutputBootstrap->IsHdrOutput()) {red=DirectX11OutputColorState::DecodeSrgb(red);green=DirectX11OutputColorState::DecodeSrgb(green);blue=DirectX11OutputColorState::DecodeSrgb(blue);}
-        ID3D11RenderTargetView* renderTargetView = OutputBootstrap->GetRenderTargetView();
-        ID3D11DepthStencilView* depthStencilView = OutputBootstrap->GetDepthStencilView();
+        if(!ActiveRenderTarget && OutputBootstrap->IsHdrOutput()) {red=DirectX11OutputColorState::DecodeSrgb(red);green=DirectX11OutputColorState::DecodeSrgb(green);blue=DirectX11OutputColorState::DecodeSrgb(blue);}
+        ID3D11RenderTargetView* renderTargetView = ActiveRenderTarget ? ActiveRenderTarget->TargetView.Get() : OutputBootstrap->GetRenderTargetView();
+        ID3D11DepthStencilView* depthStencilView = ActiveRenderTarget ? ActiveRenderTarget->DepthView.Get() : OutputBootstrap->GetDepthStencilView();
         ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
 
         const float clearColor[] = { red, green, blue, alpha };
         context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
-        if (AlphaMode == Win32RenderAlphaMode::Premultiplied) {
+        if (ActiveRenderTarget || AlphaMode == Win32RenderAlphaMode::Premultiplied) {
             float4 premultipliedClearColor = ResolvePremultipliedClearColor(float4(red, green, blue, alpha));
             const float premultipliedClearColorValues[] = { premultipliedClearColor.X.ToSingle(), premultipliedClearColor.Y.ToSingle(), premultipliedClearColor.Z.ToSingle(), premultipliedClearColor.W.ToSingle() };
             context->ClearRenderTargetView(renderTargetView, premultipliedClearColorValues);
@@ -3976,6 +4674,11 @@ PSInput VSMain(VSInput input) {
         });
 #if __has_include("RenderCommandListBuilder2D.hpp")
         CommandListBuilder = std::make_unique<RenderCommandListBuilder2D>();
+#if __has_include("ISystemTextBackend.hpp")
+        SystemText = std::make_unique<Win32SystemTextBackend>(*this);
+        set_SystemTextBackend(SystemText.get());
+        CommandListBuilder->set_SystemTextBackend(SystemText.get());
+#endif
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
         CommandListBuilder->SetCpuProfileSink(GetWindowsCpuProfileSink());
 #endif
@@ -3998,8 +4701,8 @@ PSInput VSMain(VSInput input) {
     /// when the 2D pass has not run yet. The shader's straight-alpha output is composited over the premultiplied back
     /// buffer, so the result is valid premultiplied alpha for any material alpha.
     void Win32RenderManager2D::BindPremultipliedDestinationBlendState() {
-        if (AlphaMode != Win32RenderAlphaMode::Premultiplied) {
-            throw std::logic_error("The premultiplied-destination blend state is only bound in the Premultiplied alpha mode.");
+        if (!ActiveRenderTarget && AlphaMode != Win32RenderAlphaMode::Premultiplied) {
+            throw std::logic_error("Premultiplied destination blending requires an offscreen target or a premultiplied output.");
         }
 
         EnsureBlendStates();
@@ -4223,17 +4926,17 @@ PSInput VSMain(VSInput input) {
         float height = rawViewport.W.ToSingle();
 
         if (width <= 1.0f && height <= 1.0f && width > 0.0f && height > 0.0f) {
-            offsetX *= static_cast<float>(OutputBootstrap->GetWidth());
-            offsetY *= static_cast<float>(OutputBootstrap->GetHeight());
-            width *= static_cast<float>(OutputBootstrap->GetWidth());
-            height *= static_cast<float>(OutputBootstrap->GetHeight());
+            offsetX *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            offsetY *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
+            width *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            height *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
         }
 
         if (width <= 0.0f || height <= 0.0f) {
             offsetX = 0.0f;
             offsetY = 0.0f;
-            width = static_cast<float>(OutputBootstrap->GetWidth());
-            height = static_cast<float>(OutputBootstrap->GetHeight());
+            width = static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            height = static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
         }
 
         D3D11_VIEWPORT viewport {};
@@ -4261,26 +4964,26 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Skips a pending quad/font pipeline before changing context state; otherwise prepares the actual draw.
-    bool Win32RenderManager2D::PrepareTexturedQuadDraw(ID3D11ShaderResourceView* textureView, bool rgbFontCoverage, bool allowClearType) {
+    bool Win32RenderManager2D::PrepareTexturedQuadDraw(ID3D11ShaderResourceView* textureView, bool rgbFontCoverage, bool allowClearType, bool premultipliedSource, bool linearSource) {
         if(!EnsurePipelineState()) return false;
-        BindOutputEncoding();
+        BindOutputEncoding(premultipliedSource,linearSource);
 
         ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
-        ID3D11RenderTargetView* renderTargetView = OutputBootstrap->GetRenderTargetView();
-        ID3D11DepthStencilView* depthStencilView = OutputBootstrap->GetDepthStencilView();
+        ID3D11RenderTargetView* renderTargetView = ActiveRenderTarget ? ActiveRenderTarget->TargetView.Get() : OutputBootstrap->GetRenderTargetView();
+        ID3D11DepthStencilView* depthStencilView = ActiveRenderTarget ? ActiveRenderTarget->DepthView.Get() : OutputBootstrap->GetDepthStencilView();
         context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
         context->RSSetViewports(1, &CurrentViewport);
-        context->RSSetState(OutputBootstrap->GetSampleCount() == 4 ? MultisampleRasterizerState.Get() : RasterizerState.Get());
+        context->RSSetState((!ActiveRenderTarget && OutputBootstrap->GetSampleCount() == 4) ? MultisampleRasterizerState.Get() : RasterizerState.Get());
         ApplyScissorRect();
         context->OMSetDepthStencilState(DepthStencilState.Get(), 0);
 
         const float blendFactor[] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (AlphaMode == Win32RenderAlphaMode::Premultiplied) {
+        if (ActiveRenderTarget || AlphaMode == Win32RenderAlphaMode::Premultiplied) {
             context->OMSetBlendState(PremultipliedDestinationBlendState.Get(), blendFactor, 0xFFFFFFFFu);
         } else {
             context->OMSetBlendState(AlphaBlendState.Get(), blendFactor, 0xFFFFFFFFu);
         }
-        if (rgbFontCoverage && allowClearType && AlphaMode == Win32RenderAlphaMode::Straight) {
+        if (rgbFontCoverage && allowClearType && !ActiveRenderTarget && AlphaMode == Win32RenderAlphaMode::Straight) {
             context->OMSetBlendState(FontClearTypeBlendState.Get(), blendFactor, 0xFFFFFFFFu);
         }
         context->IASetInputLayout(QuadInputLayout.Get());
@@ -4292,7 +4995,7 @@ PSInput VSMain(VSInput input) {
         context->VSSetShader(QuadVertexShader.Get(), nullptr, 0);
         context->PSSetShader(QuadPixelShader.Get(), nullptr, 0);
         if (rgbFontCoverage) {
-            context->PSSetShader(allowClearType && AlphaMode == Win32RenderAlphaMode::Straight
+            context->PSSetShader(allowClearType && !ActiveRenderTarget && AlphaMode == Win32RenderAlphaMode::Straight
                 ? FontClearTypePixelShader.Get() : FontGrayscalePixelShader.Get(), nullptr, 0);
         }
         context->PSSetShaderResources(0, 1, &textureView);
@@ -4302,12 +5005,13 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Binds this view's transfer and Windows UI white without altering shader coverage or scene exposure.
-    void Win32RenderManager2D::BindOutputEncoding() {
+    void Win32RenderManager2D::BindOutputEncoding(bool premultipliedSource,bool linearSource) {
         if(!OutputEncodingBuffer) {
             D3D11_BUFFER_DESC description{};description.ByteWidth=16;description.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             ThrowIfFailed(Bootstrap.GetDevice()->CreateBuffer(&description,nullptr,&OutputEncodingBuffer),"Create native output encoding constants failed.");
         }
-        const float values[4]={OutputBootstrap->IsHdrOutput()?1.f:0.f,OutputBootstrap->GetSdrWhiteScale(),0,0};
+        const bool hdr=ActiveRenderTarget?ActiveRenderTarget->LinearHdrColor:OutputBootstrap->IsHdrOutput();
+        const float values[4]={hdr?1.f:0.f,hdr?OutputBootstrap->GetSdrWhiteScale():1.f,premultipliedSource?1.f:0.f,linearSource?1.f:0.f};
         auto* context=Bootstrap.GetDeviceContext();context->UpdateSubresource(OutputEncodingBuffer.Get(),0,nullptr,values,0,0);
         auto* buffer=OutputEncodingBuffer.Get();context->PSSetConstantBuffers(13,1,&buffer);
     }
@@ -4318,16 +5022,16 @@ PSInput VSMain(VSInput input) {
         BindOutputEncoding();
 
         ID3D11DeviceContext* context = Bootstrap.GetDeviceContext();
-        ID3D11RenderTargetView* renderTargetView = OutputBootstrap->GetRenderTargetView();
-        ID3D11DepthStencilView* depthStencilView = OutputBootstrap->GetDepthStencilView();
+        ID3D11RenderTargetView* renderTargetView = ActiveRenderTarget ? ActiveRenderTarget->TargetView.Get() : OutputBootstrap->GetRenderTargetView();
+        ID3D11DepthStencilView* depthStencilView = ActiveRenderTarget ? ActiveRenderTarget->DepthView.Get() : OutputBootstrap->GetDepthStencilView();
         context->OMSetRenderTargets(1, &renderTargetView, depthStencilView);
         context->RSSetViewports(1, &CurrentViewport);
-        context->RSSetState(OutputBootstrap->GetSampleCount() == 4 ? MultisampleRasterizerState.Get() : RasterizerState.Get());
+        context->RSSetState((!ActiveRenderTarget && OutputBootstrap->GetSampleCount() == 4) ? MultisampleRasterizerState.Get() : RasterizerState.Get());
         ApplyScissorRect();
         context->OMSetDepthStencilState(DepthStencilState.Get(), 0);
 
         const float blendFactor[] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (AlphaMode == Win32RenderAlphaMode::Premultiplied) {
+        if (ActiveRenderTarget || AlphaMode == Win32RenderAlphaMode::Premultiplied) {
             context->OMSetBlendState(PremultipliedDestinationBlendState.Get(), blendFactor, 0xFFFFFFFFu);
         } else {
             context->OMSetBlendState(AlphaBlendState.Get(), blendFactor, 0xFFFFFFFFu);
@@ -4458,12 +5162,12 @@ PSInput VSMain(VSInput input) {
         ID3D11ShaderResourceView* textureView,
         SpriteQuad2D quad,
         float4 sourceRect,
-        byte4 color) {
+        byte4 color, bool premultipliedSource) {
         if (!HasActiveViewport || textureView == nullptr || CurrentViewport.Width <= 0.0f || CurrentViewport.Height <= 0.0f) {
             return;
         }
 
-        if(!PrepareTexturedQuadDraw(textureView)) return;
+        if(!PrepareTexturedQuadDraw(textureView,false,true,premultipliedSource)) return;
 
         const DirectX::XMFLOAT4 tint = ConvertColor(color);
 
@@ -4583,6 +5287,9 @@ PSInput VSMain(VSInput input) {
 #if __has_include("RenderCommandListBuilder2D.hpp")
         if (!CommandListBuilder) {
             CommandListBuilder = std::make_unique<RenderCommandListBuilder2D>();
+#if __has_include("ISystemTextBackend.hpp")
+            CommandListBuilder->set_SystemTextBackend(SystemText.get());
+#endif
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
             CommandListBuilder->SetCpuProfileSink(GetWindowsCpuProfileSink());
 #endif
@@ -4615,6 +5322,7 @@ PSInput VSMain(VSInput input) {
         int roundedRectCount = 0;
         const int32_t commandCount = commandList->get_Count();
         DrawCommands(commandList, texturedQuadCount, glyphQuadCount, roundedRectCount, false);
+        FlushReleasedTextures();
 #else
         renderQueue->VisitOrdered(this);
 #endif
@@ -4691,7 +5399,7 @@ PSInput VSMain(VSInput input) {
                 }
                 DrawSpriteQuad(textureView, quad,
                     commandList->GetTexturedQuadSourceRect(payloadIndex),
-                    commandList->GetTexturedQuadColor(payloadIndex));
+                    commandList->GetTexturedQuadColor(payloadIndex),texture->get_IsPremultipliedAlpha());
                 continue;
             }
 
@@ -4783,17 +5491,17 @@ PSInput VSMain(VSInput input) {
         float height = rawViewport.W.ToSingle();
 
         if (width <= 1.0f && height <= 1.0f && width > 0.0f && height > 0.0f) {
-            offsetX *= static_cast<float>(OutputBootstrap->GetWidth());
-            offsetY *= static_cast<float>(OutputBootstrap->GetHeight());
-            width *= static_cast<float>(OutputBootstrap->GetWidth());
-            height *= static_cast<float>(OutputBootstrap->GetHeight());
+            offsetX *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            offsetY *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
+            width *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            height *= static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
         }
 
         if (width <= 0.0f || height <= 0.0f) {
             offsetX = 0.0f;
             offsetY = 0.0f;
-            width = static_cast<float>(OutputBootstrap->GetWidth());
-            height = static_cast<float>(OutputBootstrap->GetHeight());
+            width = static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Width() : OutputBootstrap->GetWidth()));
+            height = static_cast<float>((camera->get_RenderTarget() ? camera->get_RenderTarget()->get_Height() : OutputBootstrap->GetHeight()));
         }
 
         D3D11_VIEWPORT viewport {};
@@ -4817,7 +5525,13 @@ PSInput VSMain(VSInput input) {
     }
 
     /// Builds a runtime texture and shares one canonical native resource per texture id.
-    RuntimeTexture* Win32RenderManager2D::BuildTextureFromRaw(TextureAsset* data) {
+    RuntimeTexture* Win32RenderManager2D::BuildTextureFromRaw(TextureAsset* data) { return UploadRawTexture(data,false); }
+
+    /// Supplies the same mipmapped raw upload contract used by layer inspection on Apple.
+    RuntimeTexture* Win32RenderManager2D::BuildMipmappedTextureFromRaw(TextureAsset* data) { return UploadRawTexture(data,true); }
+
+    /// Uploads validated RGBA pixels with explicit mip policy and existing resource-owner accounting.
+    RuntimeTexture* Win32RenderManager2D::UploadRawTexture(TextureAsset* data, bool mipmapped) {
         if (data == nullptr) {
             throw new ArgumentNullException("data");
         }
@@ -4873,6 +5587,12 @@ PSInput VSMain(VSInput input) {
                     "Cannot rebuild a live Windows texture id with different dimensions while owners remain.");
             }
 
+            D3D11_TEXTURE2D_DESC existingDescription{};
+            existingResource->second->Texture->GetDesc(&existingDescription);
+            if (((existingDescription.MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS) != 0) != mipmapped) {
+                throw new InvalidOperationException("Cannot rebuild a live Windows texture id with a different mip policy while owners remain.");
+            }
+
             RuntimeTexture* runtimeTexture = new RuntimeTexture();
             runtimeTexture->set_Id(textureId);
             runtimeTexture->set_Width(data->Width);
@@ -4894,20 +5614,6 @@ PSInput VSMain(VSInput input) {
             return runtimeTexture;
         }
 
-        D3D11_TEXTURE2D_DESC textureDescription {};
-        textureDescription.Width = static_cast<UINT>(data->Width);
-        textureDescription.Height = static_cast<UINT>(data->Height);
-        textureDescription.MipLevels = 1;
-        textureDescription.ArraySize = 1;
-        textureDescription.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        textureDescription.SampleDesc.Count = 1;
-        textureDescription.Usage = D3D11_USAGE_DEFAULT;
-        textureDescription.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-        D3D11_SUBRESOURCE_DATA textureData {};
-        textureData.pSysMem = data->Colors->Data;
-        textureData.SysMemPitch = static_cast<UINT>(static_cast<UINT64>(data->Width) * 4ULL);
-
         Win32TextureResource textureResource;
 #ifdef HELENGINE_LIGHTMAP
         textureResource.LightmapRgba.assign(data->Colors->Data,data->Colors->Data+data->Colors->Length);
@@ -4916,18 +5622,10 @@ PSInput VSMain(VSInput input) {
         textureResource.Height = data->Height;
         textureResource.OwnerCount = 1;
         textureResource.EngineOwnedOwnerCount = data->IsEngineOwned ? 1 : 0;
-        ThrowIfFailed(
-            Bootstrap.GetDevice()->CreateTexture2D(&textureDescription, &textureData, textureResource.Texture.GetAddressOf()),
-            "ID3D11Device::CreateTexture2D failed for a packaged texture asset.");
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC resourceViewDescription {};
-        resourceViewDescription.Format = textureDescription.Format;
-        resourceViewDescription.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        resourceViewDescription.Texture2D.MostDetailedMip = 0;
-        resourceViewDescription.Texture2D.MipLevels = 1;
-        ThrowIfFailed(
-            Bootstrap.GetDevice()->CreateShaderResourceView(textureResource.Texture.Get(), &resourceViewDescription, textureResource.ShaderResourceView.GetAddressOf()),
-            "ID3D11Device::CreateShaderResourceView failed for a packaged texture asset.");
+        ThrowIfFailed(DirectX11RawTextureUpload::Create(Bootstrap.GetDevice(),Bootstrap.GetDeviceContext(),
+            static_cast<UINT>(data->Width),static_cast<UINT>(data->Height),data->Colors->Data,mipmapped,
+            textureResource.Texture,textureResource.ShaderResourceView),
+            "DirectX11 raw texture upload failed.");
 
         RuntimeTexture* runtimeTexture = new RuntimeTexture();
         runtimeTexture->set_Id(textureId);
@@ -4957,8 +5655,70 @@ PSInput VSMain(VSInput input) {
     /// Borrows the application's immediate context for scoped native composition.
     ID3D11DeviceContext* Win32RenderManager2D::GetGraphicsContext() const { return Bootstrap.GetDeviceContext(); }
 
+    /// Creates a retained camera target through the shared texture registry.
+    RenderTarget* Win32RenderManager3D::CreateRenderTarget(int32_t width,int32_t height) {return RenderManager2DBridge->CreateCameraTarget(width,height,false);}
+    /// Creates a filtered target without changing the editable vector source.
+    RenderTarget* Win32RenderManager3D::CreateMipmappedRenderTarget(int32_t width,int32_t height) {return RenderManager2DBridge->CreateCameraTarget(width,height,true);}
+    /// Allocates transparent SDR or linear FP16 RGBA with one depth/stencil attachment and an optional full mip chain.
+    RenderTarget* Win32RenderManager2D::CreateCameraTarget(int32_t width,int32_t height,bool mipmapped,bool linearHdr) {
+        if(width<=0 || height<=0 || width>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            throw std::invalid_argument("Camera target dimensions exceed the Direct3D11 limit");
+        auto resource=std::make_unique<Win32TextureResource>();auto* device=Bootstrap.GetDevice();
+        D3D11_TEXTURE2D_DESC desc{};desc.Width=width;desc.Height=height;desc.MipLevels=mipmapped?0:1;desc.ArraySize=1;
+        desc.Format=linearHdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags=mipmapped?D3D11_RESOURCE_MISC_GENERATE_MIPS:0;
+        ThrowIfFailed(device->CreateTexture2D(&desc,nullptr,&resource->Texture),"Create camera color target");
+        ThrowIfFailed(device->CreateRenderTargetView(resource->Texture.Get(),nullptr,&resource->TargetView),"Create camera color view");
+        ThrowIfFailed(device->CreateShaderResourceView(resource->Texture.Get(),nullptr,&resource->ShaderResourceView),"Create camera sampled view");
+        desc.MipLevels=1;desc.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;desc.MiscFlags=0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;ThrowIfFailed(device->CreateTexture2D(&desc,nullptr,&depth),"Create camera depth");
+        ThrowIfFailed(device->CreateDepthStencilView(depth.Get(),nullptr,&resource->DepthView),"Create camera depth view");
+        const float clear[4]={0,0,0,0};Bootstrap.GetDeviceContext()->ClearRenderTargetView(resource->TargetView.Get(),clear);
+        Bootstrap.GetDeviceContext()->ClearDepthStencilView(resource->DepthView.Get(),D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL,1,0);
+        if(mipmapped)Bootstrap.GetDeviceContext()->GenerateMips(resource->ShaderResourceView.Get());
+        resource->Width=width;resource->Height=height;resource->GenerateMips=mipmapped;resource->LinearHdrColor=linearHdr;resource->OwnerCount=resource->EngineOwnedOwnerCount=1;
+        auto target=std::make_unique<RenderTarget>();const auto id=BuildGeneratedTextureResourceId();
+        target->set_Id(id);target->set_Width(width);target->set_Height(height);target->set_CanSampleAsTexture(true);target->set_HasDepthBuffer(true);
+        target->set_IsEngineOwned(true);target->set_IsPremultipliedAlpha(true);
+        TextureResources.emplace(id,std::move(resource));RuntimeTextureResourceOwners.emplace(target.get(),TextureResources.at(id).get());EngineOwnedTextureResourceIds.insert(id);
+        return target.release();
+    }
+    /// Resolves a same-device target and rejects disposed wrappers or mutated attachment metadata.
+    Win32TextureResource* Win32RenderManager2D::SelectCameraTarget(RenderTarget* target) {
+        if(!target){ActiveRenderTarget=nullptr;return nullptr;}
+        auto found=RuntimeTextureResourceOwners.find(target);
+        if(found==RuntimeTextureResourceOwners.end() || target->get_IsDisposed() || !target->get_HasDepthBuffer() || !target->get_CanSampleAsTexture()
+            || !found->second->TargetView || target->get_Width()!=found->second->Width || target->get_Height()!=found->second->Height)
+            throw std::invalid_argument("Camera target is foreign, released, or has mutated attachment metadata");
+        ActiveRenderTarget=found->second;return ActiveRenderTarget;
+    }
+    /// Draws a retained pass in physical output coordinates; shader unpremultiplication occurs exactly once.
+    bool Win32RenderManager2D::CompositeColorLayer(RenderTarget* target) {
+        auto found=RuntimeTextureResourceOwners.find(target);
+        if(found==RuntimeTextureResourceOwners.end())throw std::logic_error("Retained layer target was released prematurely.");
+        CurrentViewport={0,0,float(OutputBootstrap->GetWidth()),float(OutputBootstrap->GetHeight()),0,1};
+        HasActiveViewport=true;HasActiveClipRect=false;ClipRectStack.clear();
+        if(!PrepareTexturedQuadDraw(found->second->ShaderResourceView.Get(),false,false,true,found->second->LinearHdrColor))return false;
+        const DirectX::XMFLOAT4 white(1,1,1,1);
+        const Win32QuadVertex vertices[4]={
+            {DirectX::XMFLOAT3(-1,-1,0),DirectX::XMFLOAT2(0,1),white},
+            {DirectX::XMFLOAT3(-1,1,0),DirectX::XMFLOAT2(0,0),white},
+            {DirectX::XMFLOAT3(1,-1,0),DirectX::XMFLOAT2(1,1),white},
+            {DirectX::XMFLOAT3(1,1,0),DirectX::XMFLOAT2(1,0),white}};
+        DrawQuadVertices(vertices,4);
+        ID3D11ShaderResourceView* empty=nullptr;Bootstrap.GetDeviceContext()->PSSetShaderResources(0,1,&empty);
+        return true;
+    }
+
+    /// Copies a bounded texture region while preserving source ownership and encoded channel values.
+    ITextureReadbackOperation* Win32RenderManager2D::ReadTextureRegionAsyncCore(RuntimeTexture* texture,int32_t x,int32_t y,int32_t width,int32_t height) {
+        auto found=RuntimeTextureResourceOwners.find(texture);
+        if(!texture || texture->get_IsDisposed() || found==RuntimeTextureResourceOwners.end())throw std::invalid_argument("Readback requires a live same-device texture");
+        return new Win32TextureReadback(Bootstrap.GetDevice(),Bootstrap.GetDeviceContext(),found->second->Texture.Get(),x,y,width,height,texture->get_IsPremultipliedAlpha());
+    }
+
     /// Imports one native producer's texture into the ordinary renderer ownership and diagnostics contracts.
-    RuntimeTexture* Win32RenderManager2D::ImportGpuTexture(ID3D11Texture2D* texture) {
+    RuntimeTexture* Win32RenderManager2D::ImportGpuTexture(ID3D11Texture2D* texture, bool premultipliedAlpha) {
         if (texture == nullptr) { throw std::invalid_argument("A GPU texture is required."); }
         Microsoft::WRL::ComPtr<ID3D11Device> device;
         texture->GetDevice(&device);
@@ -4966,9 +5726,9 @@ PSInput VSMain(VSInput input) {
         texture->GetDesc(&description);
         if (device.Get() != Bootstrap.GetDevice() || description.Format != DXGI_FORMAT_R8G8B8A8_UNORM
             || (description.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 || description.ArraySize != 1
-            || description.MipLevels != 1 || description.SampleDesc.Count != 1
+            || description.MipLevels == 0 || description.SampleDesc.Count != 1
             || description.Width == 0 || description.Height == 0 || description.Width > 65535 || description.Height > 65535) {
-            throw std::invalid_argument("GPU imports require a same-device, single-sample RGBA8 shader-readable texture.");
+            throw std::invalid_argument("GPU imports require a same-device, single-sample RGBA8 shader-readable texture with a valid mip chain.");
         }
         auto resource = std::make_unique<Win32TextureResource>();
         resource->Texture = texture;
@@ -4979,6 +5739,11 @@ PSInput VSMain(VSInput input) {
         std::string id = BuildGeneratedTextureResourceId();
         auto owner = std::make_unique<RuntimeTexture>();
         owner->set_Id(id); owner->set_Width(description.Width); owner->set_Height(description.Height); owner->set_IsEngineOwned(true);
+#if __has_include("IPaintSurfaceFactory.hpp")
+        owner->set_IsPremultipliedAlpha(premultipliedAlpha);
+#else
+        if (premultipliedAlpha) throw std::invalid_argument("This generated runtime does not support premultiplied texture metadata.");
+#endif
         TextureResources.emplace(id, std::move(resource));
         RuntimeTextureResourceOwners.emplace(owner.get(), TextureResources.at(id).get());
         EngineOwnedTextureResourceIds.insert(id);
@@ -5045,6 +5810,13 @@ PSInput VSMain(VSInput input) {
 
     /// Flushes any deferred Windows runtime texture releases.
     void Win32RenderManager2D::FlushReleasedTextures() {
+#if __has_include("ISystemTextBackend.hpp")
+        if (SystemText && SystemText->HasRetiredTextures()) {
+            // Text commands can retain raster identities across frames; invalidate before releasing retired wrappers.
+            if (CommandListBuilder) CommandListBuilder->InvalidateTextCommandReuse();
+            SystemText->FlushRetiredTextures();
+        }
+#endif
     }
 
     /// Uploads one validated RGBA8 rectangle into an existing Direct3D11 texture resource.
@@ -5056,6 +5828,7 @@ PSInput VSMain(VSInput input) {
         int32_t height,
         Array<uint8_t>* rgba8,
         int32_t sourceRowPitch) {
+        HELENGINE_TRACY_DETAIL_GPU("Upload.TextureRegion/width=" + std::to_string(width) + "/height=" + std::to_string(height));
         if (texture == nullptr) {
             throw new ArgumentNullException("texture");
         }
@@ -5100,6 +5873,11 @@ PSInput VSMain(VSInput input) {
 
     /// Releases Windows renderer-owned 2D resources.
     void Win32RenderManager2D::Dispose() {
+#if __has_include("ISystemTextBackend.hpp")
+        set_SystemTextBackend(nullptr);
+        if (CommandListBuilder) CommandListBuilder->set_SystemTextBackend(nullptr);
+        SystemText.reset();
+#endif
         ShaderCompilation.reset();
         PipelinePrepared=false;
         RenderManager2D::Dispose();
@@ -5192,7 +5970,7 @@ PSInput VSMain(VSInput input) {
                 + std::to_string(quad.TopLeft.X.ToDouble()) + "," + std::to_string(quad.TopLeft.Y.ToDouble()));
             HasWritten2DDraw = true;
         }
-        DrawSpriteQuad(textureView, quad, sprite->get_SourceRect(), sprite->get_Color());
+        DrawSpriteQuad(textureView, quad, sprite->get_SourceRect(), sprite->get_Color(),sprite->get_Texture()->get_IsPremultipliedAlpha());
     }
 
     /// Returns whether runtime font atlases support independent RGB coverage and grayscale fallback.
@@ -5271,7 +6049,7 @@ PSInput VSMain(VSInput input) {
             const float4 sourceRect = glyph.SourceRect;
             const float glyphWidth = static_cast<float>(sourceRect.Z * atlasWidth * fontScale);
             const float glyphHeight = static_cast<float>(sourceRect.W * atlasHeight * fontScale);
-            const bool snapSubpixels = rgbFontCoverage && allowClearType && AlphaMode == Win32RenderAlphaMode::Straight;
+            const bool snapSubpixels = rgbFontCoverage && allowClearType && !ActiveRenderTarget && AlphaMode == Win32RenderAlphaMode::Straight;
             const float drawX = static_cast<float>(snapSubpixels ? std::round(baseX + offsetX) : baseX + offsetX);
             const double glyphY = baseY + std::round(offsetY) + (glyph.OffsetY * fontScale);
             const float drawY = static_cast<float>(snapSubpixels ? std::round(glyphY) : glyphY);

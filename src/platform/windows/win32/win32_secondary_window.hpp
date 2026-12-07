@@ -35,7 +35,7 @@ namespace helengine::windows {
         /// Reports cursor activity over a transparent overlay, where ordinary mouse messages are unavailable.
         bool ObserveCursorForActivity();
         /// Samples overlay alpha, optionally captures the final frame, then presents and counts this view's frame.
-        void CompleteFrame(bool synchronize, bool idle, bool finalFrame, bool sceneReady, bool renderReady);
+        void CompleteFrame(bool synchronize, bool idle, bool finalFrame, bool sceneReady, bool renderReady, bool immediate = false);
         /// Builds this view's final fingerprint from its own presented-frame counters.
         std::string DescribeFingerprint(bool idleEnabled) const;
         /// Reports whether this overlay has a deterministic hit-test probe result to log.

@@ -22,11 +22,19 @@ namespace helengine::windows {
     /// Copies the back buffer through a CPU-readable staging texture and writes it as a top-down 32-bit BMP to path.
     /// Preserves SDR bytes and explicitly exports scRGB as bounded premultiplied SDR with the current OS white reference.
     void DirectX11BackBufferCapture::CaptureToBmp(const std::wstring& path) {
+        int width, height;
+        auto pixels = ReadBgra(width, height);
+        BmpImageWriter::WriteTopDownBgra32(path, width, height, pixels);
+    }
+
+    std::vector<uint8_t> DirectX11BackBufferCapture::ReadBgra(int& width, int& height) {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
         ThrowIfFailed(
             Bootstrap.GetSwapChain()->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(backBuffer.GetAddressOf())),
             "IDXGISwapChain1::GetBuffer");
 
+        DXGI_SWAP_CHAIN_DESC1 chain{};
+        ThrowIfFailed(Bootstrap.GetSwapChain()->GetDesc1(&chain), "IDXGISwapChain1::GetDesc1");
         D3D11_TEXTURE2D_DESC backBufferDesc = {};
         backBuffer->GetDesc(&backBufferDesc);
         if (backBufferDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && backBufferDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -73,7 +81,7 @@ namespace helengine::windows {
                 DirectX11OutputPixelConversion::ConvertRowToSdrBgra(
                     sourceBytes + static_cast<size_t>(rowIndex) * mapped.RowPitch,
                     bgraRows.data() + static_cast<size_t>(rowIndex) * tightRowByteCount,
-                    stagingDesc.Width, stagingDesc.Format, Bootstrap.GetSdrWhiteScale());
+                    stagingDesc.Width, stagingDesc.Format, Bootstrap.GetSdrWhiteScale(), chain.AlphaMode == DXGI_ALPHA_MODE_IGNORE);
             }
         }
         catch (...) {
@@ -82,11 +90,9 @@ namespace helengine::windows {
         }
         deviceContext->Unmap(stagingTexture.Get(), 0);
 
-        BmpImageWriter::WriteTopDownBgra32(
-            path,
-            static_cast<int>(stagingDesc.Width),
-            static_cast<int>(stagingDesc.Height),
-            bgraRows);
+        width = static_cast<int>(stagingDesc.Width);
+        height = static_cast<int>(stagingDesc.Height);
+        return bgraRows;
     }
 
     /// Throws std::runtime_error carrying the operation name and the failing HRESULT in hexadecimal.
