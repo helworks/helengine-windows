@@ -1,0 +1,9 @@
+{
+  "platformId": "windows",
+  "displayName": "Windows DirectX",
+  "generatedCoreProjectPaths": [
+    "../helengine/engine/helengine.painting/helengine.painting.csproj",
+    "../helengine/engine/helengine.ui.format/helengine.ui.format.csproj",
+    "../helengine/engine/helengine.ui/helengine.ui.csproj"
+  ]
+}
