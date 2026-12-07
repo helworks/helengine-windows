@@ -1,0 +1,2 @@
+# Official production binaries are acquired by scripts/acquire-streamline.ps1.
+*.dll

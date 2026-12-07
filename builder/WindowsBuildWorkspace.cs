@@ -1,4 +1,4 @@
-﻿#nullable enable
+#nullable enable
 using System.Text.Json;
 using helengine.baseplatform.Builders;
 using helengine.baseplatform.Manifest;
@@ -227,6 +227,7 @@ public static class WindowsBuildWorkspace {
                 }
             }
 
+            WindowsDlssRuntimePackaging.Copy(nativeExecutablePath, request.OutputRoot);
             nativeBuildSucceeded = true;
             completedItems++;
             progressReporter.Report(new PlatformBuildProgressUpdate(
