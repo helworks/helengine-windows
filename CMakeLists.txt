@@ -63,6 +63,7 @@ endif()
 set(HELENGINE_WINDOWS_SOURCES
     src/helengine_windows.manifest
     src/main.cpp
+    src/platform/windows/win32/win32_debug_rest.cpp
     src/platform/windows/runtime/runtime_memory_diagnostics_provider.cpp
     src/platform/windows/runtime/runtime_memory_snapshot.cpp
     src/platform/windows/runtime/runtime_player_profile.cpp
@@ -130,7 +131,42 @@ if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
     endif()
 endif()
 
+# Native app services are linked only when the generated Core exposes their contracts.
+if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/ISystemTextBackend.hpp")
+    list(APPEND HELENGINE_WINDOWS_SOURCES
+        src/platform/windows/services/win32_system_text_backend.cpp
+        src/platform/windows/services/win32_ui_services.cpp
+        src/platform/windows/services/win32_text_entry_session.cpp)
+endif()
+if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE
+    AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IUserFileBackend.hpp"
+    AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IImageDecodeBackend.hpp"
+    AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IUiEnvironmentBackend.hpp"
+    AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/PaintMaterialLayoutFactory.hpp")
+    set(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES ON)
+    list(APPEND HELENGINE_WINDOWS_SOURCES
+        src/platform/windows/services/win32_application_services.cpp
+        src/platform/windows/services/user_file_backend.cpp
+        src/platform/windows/services/user_file_operation.cpp
+        src/platform/windows/services/user_file_write_backend.cpp
+        src/platform/windows/services/user_file_write_operation.cpp
+        src/platform/windows/services/user_file_worker.cpp
+        src/platform/windows/services/image_decode_backend.cpp
+        src/platform/windows/services/image_decode_operation.cpp
+        src/platform/windows/services/image_decode_worker.cpp
+        src/platform/windows/painting/win32_paint_gpu.cpp
+        src/platform/windows/painting/win32_paint_surface_backend.cpp
+        src/platform/windows/painting/win32_paint_surface.cpp
+        src/platform/windows/painting/win32_paint_surface_snapshot.cpp
+        src/platform/windows/painting/win32_paint_surface_factory.cpp)
+endif()
+
 add_executable(helengine_windows WIN32 ${HELENGINE_WINDOWS_SOURCES})
+if(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+    target_compile_definitions(helengine_windows PRIVATE HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES=1)
+endif()
+target_link_libraries(helengine_windows PRIVATE ws2_32 dwrite d2d1 windowscodecs imm32 comctl32 ole32 advapi32 bcrypt propsys icu)
+
 
 if(HELENGINE_ENABLE_VOXEL_GI)
     if(NOT HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
@@ -192,6 +228,9 @@ endif()
 
 if(MSVC)
     target_compile_options(helengine_windows PRIVATE /bigobj)
+    # Retain symbols for bounded profiling without disabling Release optimizer/linker folding.
+    target_compile_options(helengine_windows PRIVATE $<$<CONFIG:Release>:/Zi>)
+    target_link_options(helengine_windows PRIVATE $<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
     # Resolve deployed symbols beside the executable, never in the mutable native build cache.
     target_link_options(helengine_windows PRIVATE "/PDBALTPATH:helengine_windows.pdb")
 endif()
@@ -218,6 +257,7 @@ target_link_libraries(helengine_windows PRIVATE
 # These behavioral host tests are built explicitly and do not change the default player target.
 add_executable(helengine_windows_window_tests EXCLUDE_FROM_ALL
     tests/window_configuration_tests.cpp
+    src/platform/windows/win32/win32_activity_tracker.cpp
     src/platform/windows/win32/win32_additional_window_settings.cpp
     src/platform/windows/win32/win32_command_line_options.cpp
     src/platform/windows/win32/win32_dpi_awareness_names.cpp
@@ -471,3 +511,116 @@ target_compile_features(helengine_windows_material_cache_gpu_tests PRIVATE cxx_s
 target_link_libraries(helengine_windows_material_cache_gpu_tests PRIVATE d3d11)
 add_test(NAME windows_material_cache_warp COMMAND helengine_windows_material_cache_gpu_tests)
 set_tests_properties(windows_material_cache_warp PROPERTIES LABELS gpu)
+
+# Optional at runtime: only the Windows backend knows NVIDIA types; unsupported devices retain native rendering.
+add_library(helengine_windows_temporal STATIC
+    src/platform/windows/directx11/directx11_dlss.cpp
+    src/platform/windows/directx11/directx11_dynamic_resolution.cpp
+    src/platform/windows/directx11/directx11_gpu_frame_timer.cpp
+    src/platform/windows/directx11/directx11_temporal_render_state.cpp)
+target_include_directories(helengine_windows_temporal PUBLIC src third_party/streamline/include)
+target_compile_features(helengine_windows_temporal PUBLIC cxx_std_20)
+target_compile_definitions(helengine_windows_temporal PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(helengine_windows_temporal PUBLIC d3d11 dxgi)
+foreach(temporal_target helengine_windows helengine_windows_desktop_tests helengine_windows_pointer_tests helengine_windows_hdr_composition_tests)
+    target_link_libraries(${temporal_target} PRIVATE helengine_windows_temporal)
+endforeach()
+
+# Production redistributables are acquired explicitly; staging validates their complete whitelist at build time.
+set(HELENGINE_STREAMLINE_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline")
+add_executable(helengine_windows_dynamic_resolution_tests EXCLUDE_FROM_ALL tests/dynamic_resolution_tests.cpp src/platform/windows/directx11/directx11_dynamic_resolution.cpp)
+target_include_directories(helengine_windows_dynamic_resolution_tests PRIVATE src)
+target_compile_features(helengine_windows_dynamic_resolution_tests PRIVATE cxx_std_20)
+add_test(NAME windows_dynamic_resolution COMMAND helengine_windows_dynamic_resolution_tests)
+
+add_executable(helengine_windows_camera_temporal_tests EXCLUDE_FROM_ALL tests/camera_temporal_tests.cpp)
+target_include_directories(helengine_windows_camera_temporal_tests PRIVATE src)
+target_compile_features(helengine_windows_camera_temporal_tests PRIVATE cxx_std_20)
+target_compile_definitions(helengine_windows_camera_temporal_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(helengine_windows_camera_temporal_tests PRIVATE d3d11 d3dcompiler)
+add_test(NAME windows_camera_temporal COMMAND helengine_windows_camera_temporal_tests)
+
+add_executable(helengine_windows_dlss_tests EXCLUDE_FROM_ALL tests/directx11_dlss_tests.cpp src/platform/windows/directx11/directx11_shader_compilation.cpp)
+target_link_libraries(helengine_windows_dlss_tests PRIVATE helengine_windows_temporal d3dcompiler)
+add_test(NAME windows_dlss_rtx COMMAND helengine_windows_dlss_tests)
+set_tests_properties(windows_dlss_rtx PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+add_test(NAME windows_dlss_warp COMMAND helengine_windows_dlss_tests --warp)
+add_test(NAME windows_native_gpu_timing COMMAND helengine_windows_dlss_tests --native-timing)
+target_compile_definitions(helengine_windows_dynamic_resolution_tests PRIVATE HELENGINE_TEST_GPU_TIMER WIN32_LEAN_AND_MEAN NOMINMAX)
+target_sources(helengine_windows_dynamic_resolution_tests PRIVATE src/platform/windows/directx11/directx11_gpu_frame_timer.cpp)
+target_link_libraries(helengine_windows_dynamic_resolution_tests PRIVATE d3d11)
+
+# Run staging even when the executable is up to date; one shared dependency serializes the player/test output writes.
+# CMP0112 NEW (from cmake_minimum_required) keeps TARGET_FILE_DIR expressions from creating dependency cycles.
+add_custom_target(helengine_windows_stage_streamline
+    COMMAND ${CMAKE_COMMAND}
+        "-DSTREAMLINE_SOURCE_ROOT=${HELENGINE_STREAMLINE_SOURCE_ROOT}"
+        "-DSTREAMLINE_OUTPUT_ROOT=$<TARGET_FILE_DIR:helengine_windows>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageStreamline.cmake"
+    COMMAND ${CMAKE_COMMAND}
+        "-DSTREAMLINE_SOURCE_ROOT=${HELENGINE_STREAMLINE_SOURCE_ROOT}"
+        "-DSTREAMLINE_OUTPUT_ROOT=$<TARGET_FILE_DIR:helengine_windows_dlss_tests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageStreamline.cmake"
+    VERBATIM)
+add_dependencies(helengine_windows helengine_windows_stage_streamline)
+add_dependencies(helengine_windows_dlss_tests helengine_windows_stage_streamline)
+
+add_executable(helengine_windows_gpu_budget_pacing_tests EXCLUDE_FROM_ALL tests/gpu_budget_pacing_tests.cpp)
+target_include_directories(helengine_windows_gpu_budget_pacing_tests PRIVATE src)
+target_compile_features(helengine_windows_gpu_budget_pacing_tests PRIVATE cxx_std_20)
+add_test(NAME windows_gpu_budget_pacing COMMAND helengine_windows_gpu_budget_pacing_tests)
+
+# Resource diagnostics tests exercise only an explicitly supplied isolated filesystem fixture.
+add_executable(helengine_windows_resource_diagnostics_tests EXCLUDE_FROM_ALL
+    tests/resource_diagnostics_tests.cpp
+    src/platform/windows/runtime/runtime_render_diagnostics.cpp)
+target_include_directories(helengine_windows_resource_diagnostics_tests PRIVATE src)
+target_compile_features(helengine_windows_resource_diagnostics_tests PRIVATE cxx_std_20)
+target_compile_definitions(helengine_windows_resource_diagnostics_tests PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+# Focused offscreen GPU contract tests use WARP; no window or screen capture is created.
+if(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
+    add_executable(helengine_windows_paint_readback_tests EXCLUDE_FROM_ALL
+        tests/windows_paint_readback_tests.cpp
+        src/platform/windows/painting/win32_paint_gpu.cpp
+        src/platform/windows/painting/win32_paint_surface_backend.cpp
+        src/platform/windows/directx11/directx11_shader_compilation.cpp
+        "${HELENGINE_CORE_CPP_ROOT}/PaintCanvasDescriptor.cpp"
+        "${HELENGINE_CORE_CPP_ROOT}/PaintStamp.cpp"
+        "${HELENGINE_CORE_CPP_ROOT}/PaintRasterBase.cpp"
+        "${HELENGINE_CORE_CPP_ROOT}/PaintRasterStorage.cpp")
+    target_include_directories(helengine_windows_paint_readback_tests PRIVATE src "${HELENGINE_CORE_CPP_ROOT}")
+    target_compile_features(helengine_windows_paint_readback_tests PRIVATE cxx_std_20)
+    target_compile_definitions(helengine_windows_paint_readback_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(helengine_windows_paint_readback_tests PRIVATE d3d11 d3dcompiler)
+endif()
+
+# Platform file/image services can be exercised without generated engine state or a UI.
+add_executable(helengine_windows_native_services_tests EXCLUDE_FROM_ALL
+    tests/windows_native_services_tests.cpp
+    src/platform/windows/services/user_file_worker.cpp
+    src/platform/windows/services/image_decode_worker.cpp)
+target_include_directories(helengine_windows_native_services_tests PRIVATE src/platform/windows/services)
+target_compile_features(helengine_windows_native_services_tests PRIVATE cxx_std_20)
+target_compile_definitions(helengine_windows_native_services_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(helengine_windows_native_services_tests PRIVATE windowscodecs ole32 bcrypt advapi32)
+
+# Exact text cache identities do not need a window, GPU or generated core.
+add_executable(helengine_windows_system_text_key_tests EXCLUDE_FROM_ALL tests/windows_system_text_key_tests.cpp)
+target_include_directories(helengine_windows_system_text_key_tests PRIVATE src)
+target_compile_features(helengine_windows_system_text_key_tests PRIVATE cxx_std_20)
+
+# Complete-frame reuse is checked on synthetic hardware textures, never user screenshots.
+add_executable(helengine_windows_composed_frame_tests EXCLUDE_FROM_ALL tests/composed_frame_cache_tests.cpp)
+target_include_directories(helengine_windows_composed_frame_tests PRIVATE src)
+target_compile_features(helengine_windows_composed_frame_tests PRIVATE cxx_std_20)
+target_compile_definitions(helengine_windows_composed_frame_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(helengine_windows_composed_frame_tests PRIVATE d3d11)
+add_test(NAME windows_composed_frame COMMAND helengine_windows_composed_frame_tests)
+
+# Raw immutable-content uploads used by perspective layer inspection.
+add_executable(helengine_windows_raw_texture_tests EXCLUDE_FROM_ALL tests/raw_texture_upload_tests.cpp)
+target_include_directories(helengine_windows_raw_texture_tests PRIVATE src)
+target_compile_features(helengine_windows_raw_texture_tests PRIVATE cxx_std_20)
+target_compile_definitions(helengine_windows_raw_texture_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(helengine_windows_raw_texture_tests PRIVATE d3d11)
+add_test(NAME windows_raw_texture COMMAND helengine_windows_raw_texture_tests)
