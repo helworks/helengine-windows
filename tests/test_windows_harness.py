@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 from queue import Queue
@@ -9,10 +10,11 @@ import struct
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from windows_harness import Player, read_replies
+from windows_timeline import FORMAT, Timeline, validate, verify
 
 
 class WindowsHarnessTests(unittest.TestCase):
@@ -40,6 +42,163 @@ class WindowsHarnessTests(unittest.TestCase):
             replies = Queue()
             read_replies(BytesIO(image), replies)
             self.assertIsInstance(replies.get_nowait(), ValueError)
+
+    def test_recording_is_data(self):
+        """A recording cannot switch packages, select a new scene or run arbitrary player commands."""
+        frame = {"image": {}, "inputs": [{"command": "down space"}]}
+        data = {"format": FORMAT, "scene": "ray", "package": "build", "branches": {"main": [frame]},
+                "branch": "main", "tick": 0}
+        validate(data, "build", "ray")
+        for change in [{"scene": "other"}, {"package": "other"}, {"tick": 1}, {"tick": True}, {"branch": []}]:
+            with self.assertRaises(ValueError):
+                validate({**data, **change}, "build", "ray")
+        validate(data, "other", "ray", compare_builds=True)
+        with self.assertRaises(ValueError):
+            validate(data, "other", "different", compare_builds=True)
+        for command in ["capture file.bmp", "resume", "down b\nstep", "save bad.json", "quit", None]:
+            frame["inputs"] = [{"command": command}]
+            with self.assertRaises(ValueError):
+                validate(data, "build", "ray")
+            with self.assertRaises(ValueError):
+                validate(data, "other", "ray", compare_builds=True)
+
+    def test_candidate_failure_keeps_cursor(self):
+        """A divergent candidate is reaped without moving the old player or its timeline."""
+        active = Mock()
+        candidate = active.restart.return_value
+        candidate.package = "same"
+        candidate.__exit__ = Mock()
+        timeline = Timeline(active)
+        timeline.data = {"package": "same", "tick": 1, "branch": "main", "branches": {"main": [{}, {}]}}
+        with patch("windows_timeline.replay", side_effect=ValueError("Replay diverged")):
+            with self.assertRaisesRegex(ValueError, "diverged"):
+                timeline.command("seek 0")
+        candidate.__exit__.assert_called_once()
+        self.assertIs(timeline.player, active)
+        self.assertEqual(timeline.data["tick"], 1)
+
+    def test_observation_types_and_fields(self):
+        """Unknown fields and integer substitutions for nested booleans invalidate a checkpoint."""
+        actual = {"pointer": [1, 2, False], "ready": True}
+        verify(actual, {"ready": True, "pointer": [1, 2, False]}, 3)
+        for changed in [{**actual, "pointer": [1, 2, 0]}, {**actual, "ready": 1}, {**actual, "extra": 1}, {}]:
+            with self.assertRaisesRegex(ValueError, "tick 3"):
+                verify(actual, changed, 3)
+
+    @unittest.skipUnless(os.environ.get("WINDOWS_TEST_BUILD") and os.environ.get("WINDOWS_TEST_LEASE"),
+                         "Set WINDOWS_TEST_BUILD and WINDOWS_TEST_LEASE for native validation")
+    def test_timeline(self):
+        """Save a held edge, rewind, diverge and check both branches from a separate session."""
+        build = Path(os.environ["WINDOWS_TEST_BUILD"])
+        lease = Path(os.environ["WINDOWS_TEST_LEASE"])
+        scene = os.environ.get("WINDOWS_TEST_SCENE")
+        with Timeline(Player(build, lease, scene)) as recording:
+            command = recording.command
+            initial = command("record")
+            self.assertEqual(initial["tick"], 0)
+            self.assertEqual(initial["sha256"], command("hash")["sha256"])
+            self.assertEqual(len(command("pixel 10 20")["bgra"]), 4)
+            for invalid in ["pixel -1 0", "resume", "step 0", "fork main", "seek 1", "load missing.bmp"]:
+                with self.assertRaises(ValueError):
+                    command(invalid)
+            edge = command("step 2")
+            command("down space")
+            command("pointer 40 30 1")
+            command("step 2")
+            command("up space")
+            command("pointer 40 30 0")
+            frozen = command("until-change 4")
+            self.assertFalse(frozen["changed"])
+            self.assertEqual(frozen["advanced"], 4)
+            self.assertEqual(frozen["sha256"], edge["sha256"])
+            prior = recording.player
+            restored = command("seek 2")
+            self.assertEqual(prior.child.returncode, 0)
+            self.assertEqual(restored["verifiedFrames"], 3)
+            self.assertEqual(restored["keys"], [32])
+            self.assertEqual(restored["pointer"], [40, 30, True])
+            with self.assertRaisesRegex(ValueError, "fork"):
+                command("step")
+            command("fork reference")
+            command("down b")
+            changed = command("until-change 6")
+            self.assertTrue(changed["changed"])
+            self.assertEqual(changed["advanced"], 1)
+            different = command("step 5")
+            self.assertNotEqual(different["sha256"], frozen["sha256"])
+            self.assertEqual(command("timeline")["tips"], {"main": 8, "reference": 8})
+            checkpoint = Path(command("save trace.json")["file"])
+            with self.assertRaises(FileExistsError):
+                command("save trace.json")
+
+        with Timeline(Player(build, lease, scene)) as fresh:
+            command = fresh.command
+            loaded = command(f"load {checkpoint}")
+            self.assertEqual(loaded["sha256"], different["sha256"])
+            self.assertEqual(loaded["keys"], [32, 66])
+            self.assertEqual(loaded["verifiedFrames"], 9)
+            replayed = command("replay main")
+            self.assertEqual(replayed["sha256"], frozen["sha256"])
+            self.assertEqual(replayed["keys"], [])
+            self.assertEqual(replayed["pointer"], [40, 30, False])
+            self.assertEqual(replayed["verifiedFrames"], 9)
+            corrupt = json.loads(checkpoint.read_bytes())
+            corrupt["branches"]["reference"][3]["image"]["sha256"] = "0" * 64
+            (fresh.session / "corrupt.json").write_text(json.dumps(corrupt), encoding="utf-8")
+            active = fresh.player
+            with self.assertRaisesRegex(ValueError, "tick 3, sha256"):
+                command("load corrupt.json")
+            self.assertIs(active, fresh.player)
+            self.assertEqual(command("hash")["sha256"], frozen["sha256"])
+            self.assertEqual(command("step")["tick"], 9)
+
+        comparison_build = Path(os.environ.get("WINDOWS_TEST_ENTITY_BUILD", build))
+        with Timeline(Player(comparison_build, lease, scene)) as comparison:
+            command = comparison.command
+            baseline = json.loads(checkpoint.read_bytes())
+            baseline["package"] = "f" * 64
+            baseline["branches"]["reference"][0]["image"]["sha256"] = "0" * 64
+            baseline["branches"]["main"][0]["image"]["sha256"] = "0" * 64
+            (comparison.session / "different.json").write_text(json.dumps(baseline), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "package"):
+                command("load different.json")
+            self.assertEqual(command("state")["frame"], 0)
+            report = command("rerun different.json")
+            self.assertEqual(report["firstDifference"]["tick"], 0)
+            self.assertIn("sha256", report["firstDifference"]["fields"])
+            self.assertEqual(report["comparedFrames"], 9)
+            self.assertEqual(report["verifiedInputs"], 3)
+            self.assertEqual(report["keys"], [32, 66])
+            self.assertEqual(report["pointer"], [40, 30, True])
+            self.assertEqual(report["tick"], 8)
+            with self.assertRaisesRegex(ValueError, "boot"):
+                command("rerun different.json")
+
+    @unittest.skipUnless(os.environ.get("WINDOWS_TEST_ENTITY_BUILD") and os.environ.get("WINDOWS_TEST_LEASE"),
+                         "Set WINDOWS_TEST_ENTITY_BUILD and WINDOWS_TEST_LEASE for native entity validation")
+    def test_entity(self):
+        """Read and edit a real paused scene transform and verify the same edit on replay."""
+        build = Path(os.environ["WINDOWS_TEST_ENTITY_BUILD"])
+        lease = Path(os.environ["WINDOWS_TEST_LEASE"])
+        with Timeline(Player(build, lease, os.environ.get("WINDOWS_TEST_SCENE"))) as session:
+            command = session.command
+            with self.assertRaises(ValueError):
+                command("entity 0")
+            root = command("record")
+            before = command("entity 0")
+            self.assertGreater(before["entities"], 0)
+            for invalid in ["entity -1", f"entity {before['entities']}", "position 0 nan 0 0", "position 0 0 0"]:
+                with self.assertRaises(ValueError):
+                    command(invalid)
+            changed = command("position 0 1.5 -2.5 3")
+            self.assertEqual(changed["position"], [1.5, -2.5, 3])
+            self.assertNotEqual(changed["position"], before["position"])
+            self.assertEqual(changed["frame"], root["frame"])
+            self.assertEqual(command("entity 0"), changed)
+            self.assertEqual(command("replay")["verifiedFrames"], 1)
+            restored = command("entity 0")
+            self.assertEqual(restored["position"], changed["position"])
+            self.assertEqual(restored["id"], changed["id"])
 
     @unittest.skipUnless(os.environ.get("WINDOWS_TEST_BUILD") and os.environ.get("WINDOWS_TEST_LEASE"),
                          "Set WINDOWS_TEST_BUILD and WINDOWS_TEST_LEASE for native validation")

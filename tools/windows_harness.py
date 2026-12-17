@@ -1,7 +1,9 @@
 """Run a trusted HelEngine Windows build on its own hidden desktop and control it over stdio."""
 
 import argparse
+from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 from queue import Queue, Empty
@@ -12,6 +14,7 @@ import sys
 from threading import Thread, Timer
 import uuid
 
+from windows_timeline import Timeline
 
 CAPABILITY = "HELENGINE_WINDOWS_HARNESS_V1"
 KEYS = {"back": 8, "tab": 9, "enter": 13, "escape": 27, "space": 32,
@@ -88,6 +91,20 @@ def stage(source, workspace):
     return player
 
 
+def package_digest(player):
+    """Bind recordings to staged executable, libraries and content before game startup writes files."""
+    digest = sha256()
+    for path in sorted(player.parent.rglob("*")):
+        if path.is_file():
+            digest.update(path.relative_to(player.parent).as_posix().encode("utf-8") + b"\0")
+            with path.open("rb") as stream:
+                content = sha256()
+                while block := stream.read(1024 * 1024):
+                    content.update(block)
+                digest.update(content.digest())
+    return digest.hexdigest()
+
+
 def read_replies(stream, replies):
     """Keep binary payloads aligned with their JSON headers, also on short reads or exit."""
     try:
@@ -125,8 +142,11 @@ class Player:
     def __init__(self, build, workspace=None, scene=None, timeout=90):
         """Create fresh pipes, isolated logs and a fixed 60 Hz simulation clock."""
         source = resolve_player(build)
+        self.source = source
+        self.scene = scene
         self.lease = request_workspace() if workspace is None else {"path": str(workspace)}
         player = stage(source, Path(self.lease["path"]))
+        self.package = package_digest(player)
         self.session = player.parent
         self.timeout = timeout
         self.replies = Queue()
@@ -145,6 +165,10 @@ class Player:
         self.diagnostics = Thread(target=self._drain_logs, daemon=True)
         self.reader.start()
         self.diagnostics.start()
+
+    def restart(self):
+        """Stage another independent player while preserving this one for transactional replay."""
+        return Player(self.source, Path(self.lease["path"]), self.scene, self.timeout)
 
     def _drain_logs(self):
         """Keep diagnostic output from blocking the render thread."""
@@ -185,6 +209,18 @@ class Player:
             if path.parent != self.session or path.suffix.lower() != ".bmp":
                 raise ValueError("Use a BMP filename within the player session.")
             wire = "frame"
+        elif action == "hash" and len(words) == 1:
+            wire = "frame"
+        elif action == "pixel" and len(words) == 3:
+            x, y = map(int, words[1:])
+            wire = "frame"
+        elif action == "entity" and len(words) == 2:
+            wire = f"entity {int(words[1])}"
+        elif action == "position" and len(words) == 5:
+            coordinates = list(map(float, words[2:]))
+            if not all(math.isfinite(value) for value in coordinates):
+                raise ValueError("Expected finite coordinates.")
+            wire = f"position {int(words[1])} " + " ".join(map(str, coordinates))
         elif action in {"down", "up"} and len(words) == 2:
             key = KEYS.get(words[1].lower(), words[1])
             wire = f"{action} {int(key)}"
@@ -196,7 +232,8 @@ class Player:
         elif action == "pointer" and len(words) == 4:
             wire = " ".join(words)
         else:
-            raise ValueError("Expected state, step [N], ready [N], pause, resume, down/up KEY, pointer X Y 0|1 or capture NAME.bmp.")
+            raise ValueError("Expected state, step [N], ready [N], pause, resume, down/up KEY, pointer X Y 0|1, "
+                             "entity INDEX, position INDEX X Y Z, hash, pixel X Y or capture NAME.bmp.")
         if len(wire) > 120:
             raise ValueError("Command too long.")
         self.child.stdin.write((wire + "\n").encode("ascii"))
@@ -216,6 +253,13 @@ class Player:
             raise TimeoutError(f"Scene or rendering still loading after {wire}. See {self.session}")
         if action == "capture":
             save_bmp(path, reply)
+        elif action == "hash":
+            reply["sha256"] = sha256(reply.pop("pixels")).hexdigest()
+        elif action == "pixel":
+            if not (0 <= x < reply["width"] and 0 <= y < reply["height"]):
+                raise ValueError("Pixel outside the back buffer.")
+            start = 4 * (y * reply["width"] + x)
+            reply.update(x=x, y=y, bgra=list(reply.pop("pixels")[start:start + 4]))
         return reply
 
 
@@ -228,7 +272,7 @@ def main():
     parser.add_argument("-c", "--command", action="append", help="repeat per command, defaults to stdin")
     args = parser.parse_args()
     try:
-        with Player(args.build, args.workspace, args.scene) as player:
+        with Timeline(Player(args.build, args.workspace, args.scene)) as player:
             print(json.dumps({"session": str(player.session), "lease": player.lease, **player.command("state")}), flush=True)
             for line in args.command or sys.stdin:
                 if line.strip() == "quit":

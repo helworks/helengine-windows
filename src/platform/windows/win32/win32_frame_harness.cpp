@@ -4,6 +4,14 @@
 #include "platform/windows/directx11/directx11_bootstrap.hpp"
 #include "platform/windows/directx11/directx11_back_buffer_capture.hpp"
 
+#if __has_include("Core.hpp")
+#include "Core.hpp"
+#include "Entity.hpp"
+#include "ObjectManager.hpp"
+#include "Real.hpp"
+#include "float3.hpp"
+#endif
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -55,6 +63,36 @@ namespace helengine::windows {
             WriteReply(header.data(), header.size());
             WriteReply(pixels.data(), pixels.size());
         }
+
+#if __has_include("Core.hpp")
+        /// <summary>Inspect a live entity or edit its position through the engine setter, never a process address.</summary>
+        bool InspectEntity(Core* core, uint64_t frame, bool edit, std::istringstream& args) {
+            int index;
+            if (!core || !core->get_ObjectManager() || !(args >> index)) { return false; }
+            auto entities = core->get_ObjectManager()->get_Entities();
+            if (!entities || index < 0 || index >= entities->get_Count()) { return false; }
+            auto entity = (*entities)[index];
+            if (!entity) { return false; }
+            if (edit) {
+                float x, y, z;
+                if (!(args >> x >> y >> z) || !args.eof() || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                    return false;
+                }
+                entity->set_Position(float3(Real::FromDouble(x), Real::FromDouble(y), Real::FromDouble(z)));
+            } else if (!args.eof()) {
+                return false;
+            }
+            auto position = entity->get_Position();
+            std::ostringstream reply;
+            reply << std::setprecision(9) << "{\"frame\":" << frame << ",\"index\":" << index
+                  << ",\"entities\":" << entities->get_Count() << ",\"id\":" << entity->get_SceneEntityRuntimeId()
+                  << ",\"position\":[" << position.X.ToSingle() << ',' << position.Y.ToSingle()
+                  << ',' << position.Z.ToSingle() << "]}\n";
+            const auto line = reply.str();
+            WriteReply(line.data(), line.size());
+            return true;
+        }
+#endif
     }
 
     /// <summary>Apply commands at update boundaries. A step reply always follows its final successful draw.</summary>
@@ -84,6 +122,11 @@ namespace helengine::windows {
             } else if (command == "frame" && frame > 0) {
                 SendFrame(*Bootstrap, frame);
                 continue;
+#if __has_include("Core.hpp")
+            } else if ((op == "entity" || op == "position") && paused && IsStartupSceneReady() &&
+                       InspectEntity(EngineCore, frame, op == "position", args)) {
+                continue;
+#endif
             } else if ((op == "step" || op == "ready") && paused && (args >> count) && args.eof() && count > 0 && count <= 10000) {
                 if (op == "ready" && IsStartupSceneReady() && IsRenderedOutputReady()) { count = 0; }
             } else if ((op == "down" || op == "up") && (args >> key) && args.eof() && key > 0 && key < 256) {

@@ -46,8 +46,67 @@ Omit `--scene` to use the packaged startup scene. Omit the `-c` arguments for an
 | `down space`, `up space` | Hold or release a virtual key. Use letters, digits, arrows, back, tab, enter, escape, space or numeric engine key codes above 9. Step between press and release. |
 | `pointer 80 60 1` | Set virtual client X and Y plus the left button (1 pressed, 0 released). |
 | `capture view.bmp` | Save the last completed internal frame inside the session without advancing time. Existing files are preserved. |
+| `hash`, `pixel X Y` | Return the SHA-256 of the raw top-down BGRA bytes or one BGRA sample. Neither command writes a file. |
+| `entity INDEX` | Read a paused, loaded entity's scene runtime ID, position, frame and entity count. Start at index 0. |
+| `position INDEX X Y Z` | Edit the selected position through the engine setter while paused. The image updates on the next draw. |
 
 The launcher copies the player and runtime assets into a new subfolder of the lease. The child receives anonymous stdio pipes and uses a hidden normal Win32 window on an inactive private desktop. It never presents the DX11 swap chain. Only the resolved back buffer is read. The harness bypasses native keyboard and cursor polling, audio playback and the debug REST listener. Ordinary launches keep their usual behavior. The launcher has no attach mode. Exit code 4 indicates that Windows could not establish the private desktop.
+
+### Replay and branch a paused run
+
+Use `record` as the first control after startup. For example, pause the Demo Disc ray with Space, return to its input boundary and show the reference pose with B on a second branch.
+
+```powershell
+python -B tools/windows_harness.py $build --scene skeletal_animation `
+    -c record -c 'step 2' -c 'down space' -c 'pointer 40 30 1' `
+    -c 'step 2' -c 'up space' -c 'pointer 40 30 0' -c 'until-change 4' `
+    -c 'seek 2' -c 'fork reference' -c 'down b' -c 'step 6' `
+    -c 'save trace.json' -c 'replay main' -c timeline
+```
+
+| Command | Behavior |
+| --- | --- |
+| `record` | Wait for readiness, then advance eight updates. This observed frame becomes tick 0 of `main`. |
+| `step N` | Record every completed frame, including scenes, readiness, dimensions, held controls and the framebuffer digest. |
+| `until-change [N]` | Stop at the first different image or after N frames (default 60). Returns `advanced` and `changed`. |
+| `seek TICK [BRANCH]` | Reconstruct a recorded tick including the input changes at that boundary. The active branch is the default. |
+| `fork NAME` | Copy history through the cursor and switch to a new branch. Required before editing an earlier tick. |
+| `replay [BRANCH]` | Replay to a branch tip in a fresh process, checking every recorded tick and event in order. |
+| `timeline` | List branch tips, the cursor, the active player directory and the staged package digest. |
+| `save NAME.json` | Save all branches and the cursor under the original session directory. The reply contains the absolute path. |
+| `load PATH.json` | Restore the saved cursor using the same scene and package. Relative paths use the original session directory. Use the absolute path for another invocation. |
+| `rerun PATH.json` | At boot, apply the saved branch's keyboard and pointer inputs through its saved cursor. Allows another build of the same scene. Returns the first differing tick, changed fields, package digests and counts. |
+
+Recording keeps the player paused between commands. A key or pointer change at tick T is sampled by the next update. Entity edits are immediate and record the resulting entity identity and position. Entity indices follow the engine's current registration order. Recheck the runtime ID after scene changes. Entity commands require a rebuild of older v1 hosts.
+
+Each restore stages a new player, scans the first 33 ready frames for the recorded starting image and state, then checks every tick through the requested cursor. The previous player remains paused until verification succeeds. A mismatch reports the first divergent tick and field. The Python `Timeline` API keeps the previous session available on failure. The CLI exits on errors. Successful restores return the new session path, native anchor frame and verified frame count. Native frame numbers can differ because of asynchronous startup. Captures follow the active player.
+
+Checkpoints are input logs with observations, limited to 64 MiB. They reconstruct observable behavior by replay. They do not serialize heaps, threads, GPU resources, external I/O or hidden game state. Identical images can occur at different game times. A title with nondeterministic startup or external dependencies may diverge. Retain needed recordings before releasing storage. Replay stages another package copy per attempt, and each recorded frame incurs a GPU readback.
+
+To compare builds, start the new package with `-c "rerun $trace"`, using the absolute checkpoint path for `$trace`. This compares ticks relative to each build's own readiness plus eight updates. Shader warm-up can shift the animation phase, so a reported difference alone cannot establish its cause. The new run becomes a separate recording. Use `save` to keep it. Scene mismatches and entity edits are rejected for cross-build comparison.
+
+### Validate locally
+
+Use a private directory from Sweet Storage `request_folder` for `$lease`. The test package must contain the animated Demo Disc scene. Set `WINDOWS_TEST_ENTITY_BUILD` only for a host built with the entity commands.
+
+To build the scene with the portable editor, run these commands from a Visual Studio development shell with the Windows SDK available on PATH, INCLUDE and LIB. The working directories stay inside the lease.
+
+```powershell
+$env:TEMP = $env:TMP = $lease
+$env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
+$build = Join-Path $lease 'demo'
+& ..\helengine\scripts\build-platform.ps1 -Project C:\dev\helprojs\demodisc\project.heproj `
+    -Platform windows -Configuration Release -Output $build -CacheRoot "$lease\cache" `
+    -AdditionalArgs @('--scenes=skeletal_animation')
+```
+
+```powershell
+$env:TEMP = $env:TMP = $env:WINDOWS_TEST_LEASE = $lease
+$env:WINDOWS_TEST_BUILD = (Resolve-Path $build).Path
+$env:WINDOWS_TEST_SCENE = 'skeletal_animation'
+$env:WINDOWS_TEST_ENTITY_BUILD = $env:WINDOWS_TEST_BUILD
+python -B tests/test_windows_harness.py -v
+```
 
 Run the protocol tests with `python -B tests/test_windows_harness.py -v`. To include the native test, use the lease path from the first JSON line as `$lease` and set the following variables. The test verifies that Space toggles the Demo Disc skeletal animation independently of the host clock.
 
