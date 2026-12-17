@@ -7,6 +7,7 @@
 #include "platform/windows/win32/win32_presentation_health.hpp"
 #include "platform/windows/win32/win32_secondary_window.hpp"
 #include "platform/windows/win32/win32_debug_rest.hpp"
+#include "platform/windows/win32/win32_frame_harness.hpp"
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_desktop_host.hpp"
 
@@ -620,10 +621,12 @@ namespace helengine::windows {
             CreateSecondaryWindows();
             InitializeWindowsTracyProfiler(Bootstrap->GetDevice(), Bootstrap->GetDeviceContext());
             InitializeEngineCore();
-            Win32DebugRest::Start();
+            if (!Win32FrameHarness::Enabled()) { Win32DebugRest::Start(); }
             WriteLifecycleLog("Entering render loop.");
 
-            if (IdleFramePacer) {
+            if (Win32FrameHarness::Enabled()) {
+                RunFrameHarness();
+            } else if (IdleFramePacer) {
                 RunIdleThrottledLoop();
             } else {
                 while (PumpMessages()) {
@@ -665,7 +668,11 @@ namespace helengine::windows {
 
     /// Attaches to the parent console or creates one so host and engine logs have a stable output target.
     void Win32Application::InitializeConsole() {
+        if (Win32FrameHarness::Enabled()) {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        }
         if (BinaryStdio.Initialize()) { std::ios::sync_with_stdio(true); return; }
+        if (Win32FrameHarness::Enabled()) { throw std::runtime_error("Frame harness requires binary stdio pipes."); }
         // Desktop hosts opt out before AllocConsole so no terminal flashes during launch or recovery.
         wchar_t hideConsole[2] {};
         if (GetEnvironmentVariableW(L"HELENGINE_HIDE_CONSOLE", hideConsole, 2) == 1 && hideConsole[0] == L'1') {
@@ -712,6 +719,12 @@ namespace helengine::windows {
     void Win32Application::CreateMainWindow() {
         RuntimePlayerProfile profile = ResolveRuntimePlayerProfile();
         Win32WindowModeSettings windowModeSettings = ResolveWindowModeSettings(profile);
+        if (Win32FrameHarness::Enabled() && (CommandLineOptions.ShouldShowWindow() ||
+            windowModeSettings.GetWindowMode() != Win32WindowMode::Normal || !CommandLineOptions.GetAdditionalWindows().empty() ||
+            CommandLineOptions.HasFrameLimit() || !CommandLineOptions.HasFixedDelta() ||
+            !CommandLineOptions.HasIdleThrottle() || CommandLineOptions.GetIdleThrottleEnabled())) {
+            throw std::invalid_argument("Frame harness requires a single hidden normal window, fixed delta and idle throttle off.");
+        }
         Win32DpiAwarenessSettings dpiAwarenessSettings = ResolveDpiAwarenessSettings(profile);
         ApplyDpiAwareness(dpiAwarenessSettings);
         Win32IdleThrottleSettings idleThrottleSettings = Win32IdleThrottleSettings::Resolve(profile, CommandLineOptions);
@@ -1972,6 +1985,7 @@ namespace helengine::windows {
         int clientWidth = MainWindow->GetClientWidth();
         int clientHeight = MainWindow->GetClientHeight();
         if (clientWidth <= 0 || clientHeight <= 0) {
+            if (Win32FrameHarness::Enabled()) { throw std::runtime_error("Frame harness lost the hidden render target."); }
             return;
         }
 
@@ -2071,10 +2085,15 @@ namespace helengine::windows {
             HRESULT presentResult = S_OK;
             {
                 HELENGINE_TRACY_ZONE_N("Frame.PacingAndIdle");
-                Win32DebugRest::BeforePresent(*Bootstrap);
-                presentResult = Presenter->RenderFrame(immediateFrame);
-                Win32DebugRest::Presented(presentResult == S_OK);
-                Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(),presentResult,IsStartupSceneReady(),IsRenderedOutputReady());
+                if (Win32FrameHarness::Enabled()) {
+                    // Keep the resolved back buffer readable until the next update, including while paused.
+                    Bootstrap->GetDeviceContext()->Flush();
+                } else {
+                    Win32DebugRest::BeforePresent(*Bootstrap);
+                    presentResult = Presenter->RenderFrame(immediateFrame);
+                    Win32DebugRest::Presented(presentResult == S_OK);
+                    Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(),presentResult,IsStartupSceneReady(),IsRenderedOutputReady());
+                }
             }
             if (CommandLineOptions.HasFrameLimit()) {
                 if (HostFingerprint->RecordPresent(presentResult)) {

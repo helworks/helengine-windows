@@ -64,6 +64,7 @@ set(HELENGINE_WINDOWS_SOURCES
     src/helengine_windows.manifest
     src/main.cpp
     src/platform/windows/win32/win32_debug_rest.cpp
+    src/platform/windows/win32/win32_frame_harness.cpp
     src/platform/windows/runtime/runtime_memory_diagnostics_provider.cpp
     src/platform/windows/runtime/runtime_memory_snapshot.cpp
     src/platform/windows/runtime/runtime_player_profile.cpp

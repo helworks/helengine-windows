@@ -1,4 +1,5 @@
 #include "platform/windows/win32/win32_debug_rest.hpp"
+#include "platform/windows/win32/win32_frame_harness.hpp"
 #include "platform/windows/win32/win32_input_bridge.hpp"
 
 #include <array>
@@ -120,6 +121,7 @@ namespace helengine::windows {
         , HasLoggedInputTraceSample(false)
         , LastLoggedForegroundActive(false)
         , LastLoggedWatchedKeyMask(0) {
+        if (Win32FrameHarness::Enabled()) { return; }
         DWORD length = GetEnvironmentVariableW(L"HELENGINE_INPUT_REPLAY_FILE", nullptr, 0);
         if (length > 0) {
             if (length > 32768) { throw std::invalid_argument("Input replay path exceeds the Windows environment path limit."); }
@@ -172,6 +174,11 @@ namespace helengine::windows {
 
     /// Reads the current keyboard state from Win32 keyboard APIs.
     KeyboardState Win32InputBackend::CaptureKeyboardState() {
+        if (Win32FrameHarness::Enabled()) {
+            List<Keys> pressedKeys;
+            for (int key : Win32FrameHarness::HeldKeys) { pressedKeys.Add(static_cast<Keys>(key)); }
+            return KeyboardState(&pressedKeys, false, false);
+        }
         if (Replay.IsEnabled()) {
             List<Keys> pressedKeys;
             for (int key : Replay.NextKeys()) { pressedKeys.Add(static_cast<Keys>(key)); }
@@ -234,6 +241,12 @@ namespace helengine::windows {
 
     /// Reads the current mouse state from Win32 cursor APIs.
     MouseState Win32InputBackend::CaptureMouseState() {
+        if (Win32FrameHarness::Enabled()) {
+            State.set_X(Win32FrameHarness::X);
+            State.set_Y(Win32FrameHarness::Y);
+            State.set_LeftButton(ToButtonState(Win32FrameHarness::Down ? 1u : 0u, 1u));
+            return State;
+        }
         int x, y; bool down;
         if (Win32DebugRest::Pointer(x, y, down)) {
             State.set_X(x); State.set_Y(y);
@@ -294,6 +307,11 @@ namespace helengine::windows {
 
     /// Sets the cursor position using host client coordinates.
     void Win32InputBackend::SetPosition(int32_t x, int32_t y) {
+        if (Win32FrameHarness::Enabled()) {
+            Win32FrameHarness::X = x;
+            Win32FrameHarness::Y = y;
+            return;
+        }
         if (Window == nullptr || Window->GetHandle() == nullptr) {
             return;
         }

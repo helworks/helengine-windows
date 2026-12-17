@@ -71,6 +71,9 @@ namespace helengine::windows {
         int Run();
 
     private:
+        /// <summary>Drives the private renderer from a single inherited command stream without presenting it.</summary>
+        void RunFrameHarness();
+
         /// Keeps binary stdout independent of diagnostic output for inherited stdio sessions.
         Win32BinaryStdio BinaryStdio;
         /// Creates the main native window for the player host.

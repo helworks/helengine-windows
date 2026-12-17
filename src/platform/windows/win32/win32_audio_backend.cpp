@@ -1,4 +1,5 @@
 #include "platform/windows/win32/win32_audio_backend.hpp"
+#include "platform/windows/win32/win32_frame_harness.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,7 @@ namespace helengine::windows {
 
     /// Starts playback of one PCM audio asset and returns its backend-owned voice identifier.
     int32_t Win32AudioBackend::Play(::AudioAsset* asset, ::AudioPlaybackRequest* request) {
+        if (Win32FrameHarness::Enabled()) { return -1; }
         if (asset == nullptr) {
             return -1;
         }
