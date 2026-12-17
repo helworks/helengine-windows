@@ -1,6 +1,7 @@
 """Frame-indexed, verified replay for the private Windows player."""
 
 import json
+import operator
 import re
 import sys
 
@@ -292,6 +293,41 @@ class Timeline:
         return {"file": str(path), "count": count, "firstFrame": frames[0]["frame"], "totals": summarize_gpu(frames),
                 "frame": frames[-1]["frame"], "sha256": frames[-1]["sha256"]}
 
+    def _until_label(self, words):
+        """Stop on a unique enabled label with an integer suffix, preserving every recorded step."""
+        comparisons = {name: getattr(operator, name) for name in ("eq", "ne", "lt", "le", "gt", "ge")}
+        if (len(words) < 5 or words[1] not in comparisons or not re.fullmatch(r"-?[0-9]{1,20}", words[2])
+                or not re.fullmatch(r"[0-9]{1,4}", words[3]) or not 1 <= int(words[3]) <= 5000):
+            raise ValueError("Use until eq|ne|lt|le|gt|ge VALUE 1..5000 LABEL PREFIX.")
+        name = " ".join(words[4:])
+        if len(name) > 128:
+            raise ValueError("Expected at most 128 characters in the label prefix.")
+        match_number = re.compile(re.escape(name) + r"\s+(-?[0-9]{1,20})")
+        test = comparisons[words[1]]
+        target, limit = int(words[2]), int(words[3])
+        state = self.player.command("state")
+        if not state["paused"]:
+            raise ValueError("Pause before setting a label condition.")
+        for advanced in range(limit + 1):
+            value = None
+            if state["ready"] and state["rendered"]:
+                reply = self.player.command("labels")
+                if reply["frame"] != state["frame"]:
+                    raise RuntimeError("Player advanced while reading labels.")
+                values = [int(m[1]) for label in reply["labels"] if label["enabled"]
+                          and (m := match_number.fullmatch(label["text"] or ""))]
+                if len(values) > 1:
+                    raise ValueError("Ambiguous numeric label.")
+                if values:
+                    value = values[0]
+            hit = value is not None and test(value, target)
+            if hit or advanced == limit:
+                return {"frame": state["frame"], "advanced": advanced, "label": name, "value": value, "hit": hit}
+            previous = state["frame"]
+            state = self.command("step")
+            if not state["paused"] or state["frame"] != previous + 1:
+                raise RuntimeError("Lost frame boundary.")
+
     def command(self, line):
         """Route normal controls unchanged until recording starts or a checkpoint is loaded."""
         if "\r" in line or "\n" in line or not line.strip():
@@ -300,6 +336,8 @@ class Timeline:
         action = words[0]
         if line == "record":
             result = self._record()
+        elif action == "until":
+            result = self._until_label(words)
         elif line == "gpu":
             result = self._gpu()
         elif action == "trace" and len(words) >= 3:
