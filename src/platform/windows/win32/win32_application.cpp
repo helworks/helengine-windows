@@ -8,6 +8,7 @@
 #include "platform/windows/win32/win32_secondary_window.hpp"
 #include "platform/windows/win32/win32_debug_rest.hpp"
 #include "platform/windows/win32/win32_frame_harness.hpp"
+#include "platform/windows/directx11/directx11_pipeline_trace.hpp"
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_desktop_host.hpp"
 
@@ -1954,7 +1955,7 @@ namespace helengine::windows {
     }
 
     /// Renders and presents the current frame.
-    void Win32Application::RenderFrame() {
+    void Win32Application::RenderFrame(DirectX11PipelineTrace* trace) {
         Win32DebugRest::Tick(Bootstrap->GetWidth(), Bootstrap->GetHeight(), Bootstrap->IsHdrOutput());
 #if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
         if (!ApplicationServices) Win32UiTextUtils::RefreshTextScale();
@@ -2014,6 +2015,7 @@ namespace helengine::windows {
                     WriteSceneDiagnosticsCheckpoint("first_frame_before_update");
                 }
                 frameStage = "engine_update";
+                if (trace) { trace->Begin("update"); }
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Update");
 #if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
@@ -2025,6 +2027,7 @@ namespace helengine::windows {
                         EngineCore->Update();
                     }
                 }
+                if (trace) { trace->End(); }
                 if (shouldTraceFirstFrame) {
                     WriteLifecycleLog("First frame completed EngineCore->Update().");
                     WriteSceneDiagnosticsCheckpoint("first_frame_after_update");
@@ -2044,10 +2047,12 @@ namespace helengine::windows {
                 Bootstrap->BeginTemporalFrame();
                 Bootstrap->BeginGpuRenderSegment();
                 frameStage = "engine_draw";
+                if (trace) { trace->Begin("draw"); }
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Draw");
                     EngineCore->Draw();
                 }
+                if (trace) { trace->End(); }
                 EmitWindowsTracyProfilerPlots();
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
                 FlushWindowsCpuProfileSink(EngineCore);
@@ -2059,9 +2064,15 @@ namespace helengine::windows {
 #endif
             }
 
+            if (trace) { trace->Begin("resolve"); }
             Bootstrap->ResolveOutput();
+            if (trace) {
+                trace->End();
+                trace->Begin("finish");
+            }
             Bootstrap->EndGpuRenderSegment();
             Bootstrap->EndTemporalFrame();
+            if (trace) { trace->End(); }
             if (BackBufferCapture && CommandLineOptions.ShouldCaptureFrame(RenderedFrameCount)) {
                 frameStage = "capture";
                 try {

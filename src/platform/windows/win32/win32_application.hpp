@@ -37,6 +37,7 @@ class float4;
 namespace helengine::windows {
     class DirectX11BackBufferCapture;
     class DirectX11Bootstrap;
+    class DirectX11PipelineTrace;
     class DirectX11HostFingerprint;
     class DirectX11Presenter;
     class Win32ActivityTracker;
@@ -260,7 +261,7 @@ namespace helengine::windows {
         bool PumpMessages();
 
         /// Renders and presents the current frame.
-        void RenderFrame();
+        void RenderFrame(DirectX11PipelineTrace* trace = nullptr);
 
         /// Writes the HIT_TEST line of a --hit-test-probe run after its last frame:
         /// `HIT_TEST x=<x> y=<y> alpha=<a> clickThrough=<on|off>`, where clickThrough is the state the alpha < 8

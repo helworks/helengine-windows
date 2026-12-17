@@ -94,6 +94,7 @@ set(HELENGINE_WINDOWS_SOURCES
     src/platform/windows/win32/win32_window_style.cpp
     src/platform/windows/directx11/directx11_back_buffer_capture.cpp
     src/platform/windows/directx11/directx11_bootstrap.cpp
+    src/platform/windows/directx11/directx11_pipeline_trace.cpp
     src/platform/windows/directx11/directx11_output_attachments.cpp
     src/platform/windows/directx11/directx11_texture_preview.cpp
     src/platform/windows/directx11/directx11_shader_compilation.cpp

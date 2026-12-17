@@ -29,6 +29,18 @@ def event_evidence(command, state):
     return {"command": command, **{key: state[key] for key in fields}}
 
 
+def summarize_gpu(frames):
+    """Sum comparable pipeline counters per named region without treating invocations as draw calls."""
+    summary = {}
+    counters = ["iaPrimitives", "vsInvocations", "psInvocations", "csInvocations", "samplesPassed"]
+    for frame in frames:
+        for region in frame["gpu"]["regions"]:
+            totals = summary.setdefault(region["name"], dict.fromkeys(counters, 0))
+            for name in counters:
+                totals[name] += region[name]
+    return summary
+
+
 def canonical(value):
     """Compare JSON wire values without Python coercing booleans to integers."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -243,6 +255,43 @@ class Timeline:
             state.update(changed=frame["image"]["sha256"] != initial, advanced=advanced)
         return {**state, "sha256": frame["image"]["sha256"]}
 
+    def _gpu(self):
+        """Advance one paused frame and pair its device counters with the resolved image."""
+        if self.data:
+            frames = self.data["branches"][self.data["branch"]]
+            if self.data["tick"] != len(frames) - 1:
+                raise ValueError("Use fork NAME before changing recorded history.")
+        state = self.player.command("gpu")
+        counters = state.pop("gpu")
+        image = observe(self.player, state)
+        if self.data:
+            # Device-dependent counters belong in the trace, not the portable replay comparison.
+            frames.append({"image": image, "inputs": []})
+            self.data["tick"] += 1
+        return {**state, "sha256": image["sha256"], "gpu": counters}
+
+    def _trace(self, count, filename):
+        """Collect consecutive measured frames into a self-contained JSON trace in the active session."""
+        path = (self.player.session / filename).resolve()
+        if path.parent != self.player.session or path.suffix.lower() != ".json":
+            raise ValueError("Use a JSON trace filename in the active player session.")
+        if not 1 <= count <= 10000:
+            raise ValueError("Trace length must be 1 to 10000 frames.")
+        if path.exists():
+            raise FileExistsError(path)
+        frames = []
+        for _ in range(count):
+            measured = self.command("gpu")
+            if frames and measured["frame"] != frames[-1]["frame"] + 1:
+                raise RuntimeError("Frame gap in D3D11 trace.")
+            frames.append(measured)
+        payload = {"format": "helengine-windows-gpu/1", "package": self.player.package,
+                   "scene": self.player.scene, "frames": frames}
+        with path.open("x", encoding="utf-8") as output:
+            json.dump(payload, output, separators=(",", ":"), allow_nan=False)
+        return {"file": str(path), "count": count, "firstFrame": frames[0]["frame"], "totals": summarize_gpu(frames),
+                "frame": frames[-1]["frame"], "sha256": frames[-1]["sha256"]}
+
     def command(self, line):
         """Route normal controls unchanged until recording starts or a checkpoint is loaded."""
         if "\r" in line or "\n" in line or not line.strip():
@@ -251,6 +300,10 @@ class Timeline:
         action = words[0]
         if line == "record":
             result = self._record()
+        elif line == "gpu":
+            result = self._gpu()
+        elif action == "trace" and len(words) >= 3:
+            result = self._trace(int(words[1]), line.split(maxsplit=2)[2])
         elif action in {"save", "load", "rerun"} and len(words) >= 2:
             result = self._checkpoint(action, line.split(maxsplit=1)[1])
         elif not self.data or action in {"state", "hash", "pixel", "capture", "pause", "entity", "labels"}:

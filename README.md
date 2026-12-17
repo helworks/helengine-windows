@@ -53,6 +53,29 @@ Omit `--scene` to use the packaged startup scene. Omit the `-c` arguments for an
 
 The launcher copies the player and runtime assets into a new subfolder of the lease. The child receives anonymous stdio pipes and uses a hidden normal Win32 window on an inactive private desktop. It never presents the DX11 swap chain. Only the resolved back buffer is read. The harness bypasses native keyboard and cursor polling, audio playback and the debug REST listener. Ordinary launches keep their usual behavior. The launcher has no attach mode. Exit code 4 indicates that Windows could not establish the private desktop.
 
+### Inspect the Direct3D 11 pipeline
+
+Use a player built with the pipeline tracer. After `ready`, `gpu` advances one paused frame and returns the frame state, resolved BGRA SHA-256 and hardware counters. `trace N NAME.json` collects 1 to 10,000 consecutive measured frames in the active session and returns the path, frame range and totals by region. It refuses to overwrite an existing file.
+
+```powershell
+python -B tools/windows_harness.py $build --scene skeletal_animation `
+    -c record -c gpu -c 'trace 4 moving.json' -c 'down space' `
+    -c 'trace 4 frozen.json' -c 'up space' -c 'save route.json' -c replay
+```
+
+The `helengine-windows-gpu/1` trace contains the package digest, startup scene and ordered frames. Each frame includes held keys, virtual pointer, dimensions, scene state and image hash. During recording it also carries the timeline branch and tick. Each GPU record includes sample count, DXGI output format, D3D feature level and four regions in submission order.
+
+| Region | Commands covered |
+| --- | --- |
+| `update` | Engine update and application service refresh |
+| `draw` | Engine draw |
+| `resolve` | Output resolution |
+| `finish` | End of GPU render segment and temporal frame |
+
+For each region the D3D11 immediate context reports input assembler vertices and primitives, vertex, hull, domain, geometry, pixel and compute shader invocations, geometry output primitives, clipper inputs and outputs, and samples passing depth and stencil. A background clear or resource copy can yield zero shader work. The counts do not identify individual draw calls or measure elapsed GPU time. `endState` describes the bindings at the end of the region. It includes primitive topology, vertex slot 0 stride and offset, color slot 0 and depth view formats (null if unbound), and viewports as X, Y, width, height, minimum depth and maximum depth.
+
+The tracer creates pipeline statistics and occlusion queries only on measured steps. It requests completion and reads the internal frame before advancing again, which can slow execution. Timelines verify images and controls independently of device counters. Keep trace files separately. For native validation set `WINDOWS_TEST_GPU_BUILD` to the tracing package, `WINDOWS_TEST_LEASE` to a private Sweet Storage directory and run `python -B tests/test_windows_gpu.py -v`.
+
 ### Replay and branch a paused run
 
 Use `record` as the first control after startup. For example, pause the Demo Disc ray with Space, return to its input boundary and show the reference pose with B on a second branch.

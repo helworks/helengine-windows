@@ -2,6 +2,7 @@
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_window.hpp"
 #include "platform/windows/directx11/directx11_bootstrap.hpp"
+#include "platform/windows/directx11/directx11_pipeline_trace.hpp"
 #include "platform/windows/directx11/directx11_back_buffer_capture.hpp"
 
 #if __has_include("Core.hpp")
@@ -164,6 +165,7 @@ namespace helengine::windows {
             std::string op;
             args >> op;
             int count = 0, key, x, y, button;
+            std::unique_ptr<DirectX11PipelineTrace> trace;
             if (command.empty()) {
                 count = 1;
             } else if (command == "quit") {
@@ -174,6 +176,15 @@ namespace helengine::windows {
                 SendFrame(*Bootstrap, frame);
                 continue;
 #if __has_include("Core.hpp")
+            } else if (command == "gpu" && paused && IsStartupSceneReady() && IsRenderedOutputReady()) {
+                try {
+                    trace = std::make_unique<DirectX11PipelineTrace>(*Bootstrap);
+                } catch (const std::runtime_error&) {
+                    constexpr std::string_view error = "{\"error\":\"D3D11 counters unavailable\"}\n";
+                    WriteReply(error.data(), error.size());
+                    continue;
+                }
+                count = 1;
             } else if (command == "labels" && paused && IsStartupSceneReady() && InspectLabels(EngineCore, frame)) {
                 continue;
             } else if ((op == "entity" || op == "position") && paused && IsStartupSceneReady() &&
@@ -200,7 +211,7 @@ namespace helengine::windows {
                 if (index && (!PumpMessages() || !PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, nullptr, nullptr))) {
                     return;
                 }
-                RenderFrame();
+                RenderFrame(trace.get());
                 ++frame;
                 if (op == "ready" && IsStartupSceneReady() && IsRenderedOutputReady()) { break; }
             }
@@ -219,7 +230,12 @@ namespace helengine::windows {
                 reply << held;
                 first = false;
             }
-            reply << "]}\n";
+            reply << ']';
+            if (trace) {
+                reply << ",\"gpu\":";
+                trace->WriteJson(*Bootstrap, reply);
+            }
+            reply << "}\n";
             const auto line = reply.str();
             WriteReply(line.data(), line.size());
         }
