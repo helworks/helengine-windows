@@ -145,6 +145,29 @@ $module = Join-Path $lease ("Harness-" + [guid]::NewGuid().ToString('N'))
 
 Check `HarnessSceneComponent.cpp`, `HarnessSceneComponent.hpp`, `HarnessState.cpp` and `HarnessState.hpp` against `$graph\generated-core` before using this shortcut. If the A control differs, use the full editor builds. Stage those four compiler outputs as a unit in each fresh generated-core and cooked code tree. Build the `helengine_windows` target with `HELENGINE_CORE_CPP_ROOT` set to that staged generated-core, `HELENGINE_CODE_ROOT` to its package code directory and `HELENGINE_WINDOWS_NATIVE_PROFILE=Release`. The complete runtime package also needs the matching cooked content and Streamline files.
 
+### Keep the engine object between C# edits
+
+For local iteration, configure a dedicated Ninja directory once. Set `$core` and `$package` to the private, staged generated-core and package paths described above. CMake reads the generator's ordered list of C++ includes. It groups the selected files into one translation unit and the rest into another. The generator's original file stays intact. Without the option, the host continues to compile the original unity file.
+
+```powershell
+$native = Join-Path $lease 'iteration'
+$group = 'HarnessSceneComponent.cpp;HarnessState.cpp;GeneratedRuntimeHarnessSceneComponentDeserializer.cpp;RoundedRectComponent.cpp'
+cmake -S . -B $native -G Ninja -DCMAKE_BUILD_TYPE=Release -DHELENGINE_WINDOWS_NATIVE_PROFILE=Release `
+    "-DHELENGINE_CORE_CPP_ROOT=$core" "-DHELENGINE_CODE_ROOT=$package\code" `
+    "-DHELENGINE_WINDOWS_ITERATION_SOURCES=$group"
+cmake --build $native --target helengine_windows --parallel 2
+```
+
+After each module conversion use the same build directory. `copy_if_different` preserves timestamps for unchanged headers. Keep the corresponding cooked files in sync when assembling the runtime package.
+
+```powershell
+$sources = (Get-ChildItem "$module\Harness*" -File).FullName
+cmake -E copy_if_different $sources $core
+cmake --build $native --target helengine_windows --parallel 2
+```
+
+This grouping includes the component deserializer that uses the edited header and the rounded rectangle implementation required by the component's dynamic cast. Different scenes can require different groups. The option accepts paths relative to the generated root in a simple include-only unity file. Unknown names and unsupported directives fail configuration. Clear `HELENGINE_WINDOWS_ITERATION_SOURCES` to restore the original build. Check the compiler log for `unity_gameplay` and run the menu probe after changes. Header dependencies shared between groups may require recompiling both.
+
 Run the protocol tests with `python -B tests/test_windows_harness.py -v`. To include the native test, use the lease path from the first JSON line as `$lease` and set the following variables. The test verifies that Space toggles the Demo Disc skeletal animation independently of the host clock.
 
 ```powershell

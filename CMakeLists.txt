@@ -163,6 +163,11 @@ if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE
 endif()
 
 add_executable(helengine_windows WIN32 ${HELENGINE_WINDOWS_SOURCES})
+set(HELENGINE_WINDOWS_ITERATION_SOURCES "" CACHE STRING "Generated .cpp files to compile separately for faster Windows iteration.")
+if(HELENGINE_WINDOWS_ITERATION_SOURCES)
+    include(cmake/WindowsIteration.cmake)
+    helengine_windows_configure_iteration(helengine_windows "${HELENGINE_CORE_TRANSLATION_UNIT}")
+endif()
 if(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
     target_compile_definitions(helengine_windows PRIVATE HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES=1)
 endif()
