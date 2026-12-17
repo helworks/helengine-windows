@@ -224,7 +224,7 @@ class Player:
         elif action in {"down", "up"} and len(words) == 2:
             key = KEYS.get(words[1].lower(), words[1])
             wire = f"{action} {int(key)}"
-        elif action in {"pause", "resume", "state"} and len(words) == 1:
+        elif action in {"pause", "resume", "state", "labels"} and len(words) == 1:
             wire = action
         elif action in {"step", "ready"} and len(words) in {1, 2}:
             count = words[1] if len(words) == 2 else ("1" if action == "step" else "600")
@@ -233,7 +233,7 @@ class Player:
             wire = " ".join(words)
         else:
             raise ValueError("Expected state, step [N], ready [N], pause, resume, down/up KEY, pointer X Y 0|1, "
-                             "entity INDEX, position INDEX X Y Z, hash, pixel X Y or capture NAME.bmp.")
+                             "labels, entity INDEX, position INDEX X Y Z, hash, pixel X Y or capture NAME.bmp.")
         if len(wire) > 120:
             raise ValueError("Command too long.")
         self.child.stdin.write((wire + "\n").encode("ascii"))

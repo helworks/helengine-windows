@@ -48,6 +48,7 @@ Omit `--scene` to use the packaged startup scene. Omit the `-c` arguments for an
 | `capture view.bmp` | Save the last completed internal frame inside the session without advancing time. Existing files are preserved. |
 | `hash`, `pixel X Y` | Return the SHA-256 of the raw top-down BGRA bytes or one BGRA sample. Neither command writes a file. |
 | `entity INDEX` | Read a paused, loaded entity's scene runtime ID, position, frame and entity count. Start at index 0. |
+| `labels` | Read text components in registered entities of a paused, loaded scene. Each entry carries entity and component indices, runtime ID, entity hierarchy status and the current text. It describes engine state before any subsequent render. Replies must fit one 64 KiB protocol line. |
 | `position INDEX X Y Z` | Edit the selected position through the engine setter while paused. The image updates on the next draw. |
 
 The launcher copies the player and runtime assets into a new subfolder of the lease. The child receives anonymous stdio pipes and uses a hidden normal Win32 window on an inactive private desktop. It never presents the DX11 swap chain. Only the resolved back buffer is read. The harness bypasses native keyboard and cursor polling, audio playback and the debug REST listener. Ordinary launches keep their usual behavior. The launcher has no attach mode. Exit code 4 indicates that Windows could not establish the private desktop.
@@ -83,7 +84,7 @@ Each restore stages a new player, scans the first 33 ready frames for the record
 
 Checkpoints are input logs with observations, limited to 64 MiB. They reconstruct observable behavior by replay. They do not serialize heaps, threads, GPU resources, external I/O or hidden game state. Identical images can occur at different game times. A title with nondeterministic startup or external dependencies may diverge. Retain needed recordings before releasing storage. Replay stages another package copy per attempt, and each recorded frame incurs a GPU readback.
 
-To compare builds, start the new package with `-c "rerun $trace"`, using the absolute checkpoint path for `$trace`. This compares ticks relative to each build's own readiness plus eight updates. Shader warm-up can shift the animation phase, so a reported difference alone cannot establish its cause. The new run becomes a separate recording. Use `save` to keep it. Scene mismatches and entity edits are rejected for cross-build comparison.
+To compare builds, start the new package with `-c "rerun $trace"`, using the absolute checkpoint path for `$trace`. This compares ticks relative to each build's own readiness plus eight updates. Shader warm-up can shift the animation phase, so a reported difference alone cannot establish its cause. Use `-c "rerun --align $trace"` when the scene starts identically in both builds. This requires an exact match for the initial image and controls before the first recorded input. The new run becomes a separate recording. Use `save` to keep it. Scene mismatches and entity edits are rejected for cross-build comparison.
 
 ### Validate locally
 
@@ -107,6 +108,42 @@ $env:WINDOWS_TEST_SCENE = 'skeletal_animation'
 $env:WINDOWS_TEST_ENTITY_BUILD = $env:WINDOWS_TEST_BUILD
 python -B tests/test_windows_harness.py -v
 ```
+
+### Compare the Demo Disc Code builds
+
+The Windows check uses the prepared `DemoDiscMainMenu;harness-code` subset. In the sibling PS1 repository, `tools/harness/ps1-code/menu-route/prepare.py` creates the two isolated project copies under `HELWORKS_SWEET_TEMP`. It checks the source inventory and the one-byte C# change from `CodeGain = 3u` to `CodeGain = 5u`. For a full rebuild, pass each private `game/project.heproj` to the Windows build command above with `-AdditionalArgs @('--scenes=DemoDiscMainMenu;harness-code')` and separate output folders.
+
+Run the following from this repository with a private lease. Both packages need the `labels` command.
+
+```powershell
+$env:TEMP = $env:TMP = $env:WINDOWS_TEST_LEASE = $lease
+$pair = (Resolve-Path '..\builds\windows-harness\code-menu').Path
+$env:WINDOWS_TEST_CODE_A = "$pair\A"
+$env:WINDOWS_TEST_CODE_B = "$pair\B"
+python -B tests/test_windows_code.py -v
+python -B tools/windows_harness.py "$pair\B" --scene DemoDiscMainMenu --workspace $lease `
+    -c "rerun --align $pair\route.json" -c labels
+```
+
+The test records two virtual Enter presses on A, runs a fresh A control and replays on B. It checks all control frames, requires four input edges, checks the game update and compares the two final framebuffer hashes. At update 45 the text components should report 136 on A and 226 on B. The test prints the path of `code-results.json` beside the recording. These observations cover the engine's registered label strings and internal image hashes. They do not measure GPU presentation latency.
+
+The local pair used the editor's generated Release Core, startup manifests and cooked scene data. Only the Harness module needed another C# conversion. Re-running the published C++ generator on the build graph's `code-projects/Harness/Harness.csproj` reproduced the four original Harness sources byte for byte on A. The B conversion changed one byte in the generated gain constant. Each native build used a fresh source tree with the corresponding complete module output and a separate CMake build directory. A different scene, engine, profile or module dependency can require regenerating the graph. Never edit generated files to simulate the source change.
+
+For the narrow constant-only iteration, retain the editor publication (`$publish`), its restore artifacts (`$env:ArtifactsPath`), the complete `build-graph` directory (`$graph`) and the private project it references. Run this from that private project's root first with the original source, then after applying the authored C# change there. Select a new output directory each time. These arguments apply to the tested Windows Release profile with 32-bit arithmetic and storage.
+
+```powershell
+$module = Join-Path $lease ("Harness-" + [guid]::NewGuid().ToString('N'))
+& "$publish\codegen\codegen.exe" --cpp --project "$graph\code-projects\Harness\Harness.csproj" `
+    --output $module --platform windows --language cpp --endianness little `
+    --feature-catalog "$env:HELENGINE_SOURCE_ROOT\engine\helengine.editor\codegen\features\helengine-feature-catalog.json" `
+    --set runtime-specialization=windows-loose-files --set include-project-defined-preprocessor-symbols=true `
+    --set 'additional-preprocessor-symbols=DESKTOP_PLATFORM,HELENGINE_ENV_RELEASE,HELENGINE_RUNTIME_SUPPORTS_RENDER_MANAGER_2D_TEXTURE_RELEASE_FLUSH,HELENGINE_CODEGEN_DISABLE_MENU_REFLECTION' `
+    --set 'codegen-enabled-features=host_file_system;runtime_profiler' `
+    --set codegen-use-exceptions=true --set codegen-use-rtti=true `
+    --set real-storage-bits=32 --set real-arithmetic-bits=32 --set write-conversion-report=true
+```
+
+Check `HarnessSceneComponent.cpp`, `HarnessSceneComponent.hpp`, `HarnessState.cpp` and `HarnessState.hpp` against `$graph\generated-core` before using this shortcut. If the A control differs, use the full editor builds. Stage those four compiler outputs as a unit in each fresh generated-core and cooked code tree. Build the `helengine_windows` target with `HELENGINE_CORE_CPP_ROOT` set to that staged generated-core, `HELENGINE_CODE_ROOT` to its package code directory and `HELENGINE_WINDOWS_NATIVE_PROFILE=Release`. The complete runtime package also needs the matching cooked content and Streamline files.
 
 Run the protocol tests with `python -B tests/test_windows_harness.py -v`. To include the native test, use the lease path from the first JSON line as `$lease` and set the following variables. The test verifies that Space toggles the Demo Disc skeletal animation independently of the host clock.
 

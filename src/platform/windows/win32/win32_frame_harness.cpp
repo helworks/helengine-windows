@@ -9,6 +9,7 @@
 #include "Entity.hpp"
 #include "ObjectManager.hpp"
 #include "Real.hpp"
+#include "TextComponent.hpp"
 #include "float3.hpp"
 #endif
 #include <cmath>
@@ -65,6 +66,56 @@ namespace helengine::windows {
         }
 
 #if __has_include("Core.hpp")
+        /// <summary>Quote UTF-8 engine text without letting a multiline label split a protocol reply.</summary>
+        void WriteLabel(std::ostream& output, const HeCppString& text) {
+            constexpr char hex[] = "0123456789abcdef";
+            output << '"';
+            for (size_t index = 0; index < text.size(); ++index) {
+                const auto byte = static_cast<unsigned char>(text[index]);
+                if (byte < 32) {
+                    output << "\\u00" << hex[byte >> 4] << hex[byte & 15];
+                } else {
+                    if (byte == '"' || byte == '\\') { output << '\\'; }
+                    output << static_cast<char>(byte);
+                }
+            }
+            output << '"';
+        }
+
+        /// <summary>Read registered text components at one paused update boundary, bounded by the pipe line limit.</summary>
+        bool InspectLabels(Core* core, uint64_t frame) {
+            if (!core || !core->get_ObjectManager()) { return false; }
+            auto entities = core->get_ObjectManager()->get_Entities();
+            if (!entities) { return false; }
+            std::ostringstream output;
+            output << std::boolalpha << "{\"frame\":" << frame << ",\"labels\":[";
+            bool first = true;
+            for (int index = 0; index < entities->get_Count(); ++index) {
+                auto entity = (*entities)[index];
+                if (!entity || !entity->get_Components()) { continue; }
+                auto components = entity->get_Components();
+                for (int slot = 0; slot < components->get_Count(); ++slot) {
+                    auto label = dynamic_cast<TextComponent*>((*components)[slot]);
+                    if (!label) { continue; }
+                    if (!first) { output << ','; }
+                    first = false;
+                    output << "{\"index\":" << index << ",\"id\":" << entity->get_SceneEntityRuntimeId()
+                           << ",\"component\":" << slot << ",\"enabled\":" << entity->get_IsHierarchyEnabled()
+                           << ",\"text\":";
+                    const auto text = label->get_Text();
+                    if (text.size() > 65532) { return false; }
+                    if (text.is_null()) { output << "null"; }
+                    else { WriteLabel(output, text); }
+                    output << '}';
+                    if (output.tellp() > 65532) { return false; }
+                }
+            }
+            output << "]}\n";
+            const auto line = output.str();
+            WriteReply(line.data(), line.size());
+            return true;
+        }
+
         /// <summary>Inspect a live entity or edit its position through the engine setter, never a process address.</summary>
         bool InspectEntity(Core* core, uint64_t frame, bool edit, std::istringstream& args) {
             int index;
@@ -123,6 +174,8 @@ namespace helengine::windows {
                 SendFrame(*Bootstrap, frame);
                 continue;
 #if __has_include("Core.hpp")
+            } else if (command == "labels" && paused && IsStartupSceneReady() && InspectLabels(EngineCore, frame)) {
+                continue;
             } else if ((op == "entity" || op == "position") && paused && IsStartupSceneReady() &&
                        InspectEntity(EngineCore, frame, op == "position", args)) {
                 continue;

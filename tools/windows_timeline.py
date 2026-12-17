@@ -75,16 +75,21 @@ def validate(data, package, scene, *, compare_builds=False):
         raise ValueError("Invalid saved cursor.")
 
 
-def replay(player, frames, target):
-    """Find the recorded anchor after asynchronous warm-up and verify every input edge and frame."""
+def find_anchor(player, expected):
+    """Match the initial observation after asynchronous warm-up without replaying any pending inputs."""
     state = player.command("ready")
     for offset in range(33):
         actual = observe(player, state)
-        if canonical(actual) == canonical(frames[0]["image"]):
-            break
+        if canonical(actual) == canonical(expected):
+            return state
         if offset == 32:
             raise ValueError("Cannot match the initial frame within 32 ticks of ready.")
         state = player.command("step")
+
+
+def replay(player, frames, target):
+    """Find the recorded anchor after asynchronous warm-up and verify every input edge and frame."""
+    state = find_anchor(player, frames[0]["image"])
     anchor = state["frame"]
     for tick in range(target + 1):
         frame = frames[tick]
@@ -118,15 +123,18 @@ class Timeline:
         """Reap the current player even on failed replay or broken pipes."""
         self.player.__exit__(*error)
 
-    def _record(self):
+    def _record(self, anchor=None):
         """Establish tick zero from a clean startup with enough slack for shader warm-up."""
         state = self.player.command("state")
         if self.data is not None or state["frame"] != 0:
             raise ValueError("Start recording at boot, before ready or step.")
         if not state["paused"] or state["keys"] or state["pointer"] != [0, 0, False]:
             raise ValueError("Record requires paused startup with neutral controls.")
-        self.player.command("ready")
-        state = self.player.command("step 8")
+        if anchor is None:
+            self.player.command("ready")
+            state = self.player.command("step 8")
+        else:
+            state = find_anchor(self.player, anchor)
         frame = {"image": observe(self.player, state), "inputs": []}
         self.data = {"format": FORMAT, "package": self.player.package, "scene": self.player.scene,
                      "branch": "main", "tick": 0, "branches": {"main": [frame]}}
@@ -154,6 +162,9 @@ class Timeline:
 
     def _checkpoint(self, action, filename):
         """Save without overwriting, or load a bounded recording from a previous invocation."""
+        align = action == "rerun" and filename.startswith("--align ")
+        if align:
+            filename = filename.split(maxsplit=1)[1]
         path = (self.session / filename).resolve()
         if path.suffix.lower() != ".json":
             raise ValueError("Expected a JSON checkpoint.")
@@ -173,15 +184,15 @@ class Timeline:
         data = json.loads(content)
         validate(data, self.player.package, self.player.scene, compare_builds=action == "rerun")
         if action == "rerun":
-            return self._rerun(data)
+            return self._rerun(data, align)
         return self._restore(data, data["branch"], data["tick"])
 
-    def _rerun(self, baseline):
+    def _rerun(self, baseline, align):
         """Drive a new build with the saved keyboard and pointer inputs and measure visible differences."""
         frames = baseline["branches"][baseline["branch"]][:baseline["tick"] + 1]
         if any(event["command"].startswith("position ") for frame in frames for event in frame["inputs"]):
             raise ValueError("Rerun accepts only keyboard and pointer events. Entity indices can change across builds.")
-        self._record()
+        anchor = self._record(frames[0]["image"] if align else None)
         recorded = self.data["branches"]["main"]
         first = None
         different = events = 0
@@ -204,7 +215,7 @@ class Timeline:
         return {**self.player.command("state"), "baselineBranch": baseline["branch"],
                 "baselinePackage": baseline["package"], "package": self.player.package,
                 "comparedFrames": len(frames), "differentFrames": different, "firstDifference": first,
-                "verifiedInputs": events}
+                "verifiedInputs": events, "aligned": align, "anchor": anchor["frame"]}
 
     def _edit(self, line, frames):
         """Append an input boundary or observe every completed step at the branch tip."""
@@ -242,7 +253,7 @@ class Timeline:
             result = self._record()
         elif action in {"save", "load", "rerun"} and len(words) >= 2:
             result = self._checkpoint(action, line.split(maxsplit=1)[1])
-        elif not self.data or action in {"state", "hash", "pixel", "capture", "pause", "entity"}:
+        elif not self.data or action in {"state", "hash", "pixel", "capture", "pause", "entity", "labels"}:
             result = self.player.command(line)
         else:
             branches = self.data["branches"]
