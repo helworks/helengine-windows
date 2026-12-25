@@ -1,4 +1,7 @@
 #include "platform/windows/win32/win32_render_bridge.hpp"
+#if __has_include("RenderManager2D.hpp")
+#include "platform/windows/win32/win32_skinning_bridge.hpp"
+#endif
 #include "platform/windows/win32/win32_camera_temporal_pass.hpp"
 #include "platform/windows/directx11/directx11_material_texture_batch.hpp"
 #include "platform/windows/directx11/directx11_raw_texture_upload.hpp"
@@ -1341,6 +1344,26 @@ PSInput VSMain(VSInput input) {
 #endif
 
     /// Builds a GPU-ready runtime model from raw mesh asset metadata.
+    bool Win32RuntimeModel::TryUpdateSkinnedVertices(ModelAsset* pose) {
+        if (!UploadContext || !VertexBuffer || !StaticGeometry || !pose || !pose->Positions || !pose->Normals ||
+            pose->Positions->Length != static_cast<int32_t>(VertexCount) ||
+            pose->Normals->Length != static_cast<int32_t>(VertexCount) ||
+            StaticGeometry->Vertices.size() != VertexCount) {
+            return false;
+        }
+        static_assert(sizeof(DirectX11StaticMeshSource::Vertex) == sizeof(Win32VertexPositionNormalUV));
+        auto& vertices = StaticGeometry->Vertices;
+        for (UINT i = 0; i < VertexCount; ++i) {
+            const float3& p = pose->Positions->Data[i];
+            const float3& n = pose->Normals->Data[i];
+            vertices[i].Position = DirectX::XMFLOAT3(p.X.ToSingle(), p.Y.ToSingle(), p.Z.ToSingle());
+            vertices[i].Normal = DirectX::XMFLOAT3(n.X.ToSingle(), n.Y.ToSingle(), n.Z.ToSingle());
+        }
+        UploadContext->UpdateSubresource(VertexBuffer.Get(), 0, nullptr, vertices.data(), 0, 0);
+        SetBounds(pose->BoundsMin, pose->BoundsMax);
+        return true;
+    }
+
     RuntimeModel* Win32RenderManager3D::BuildModelFromRaw(ModelAsset* data) {
         HELENGINE_TRACY_ZONE_N("Resource.BuildModel");
         Win32RuntimeModel* runtimeModel = new Win32RuntimeModel();
@@ -1417,6 +1440,7 @@ PSInput VSMain(VSInput input) {
                     "ID3D11Device::CreateBuffer failed for the Windows mesh vertex buffer.");
                 runtimeModel->SetBounds(boundsMin, boundsMax);
                 runtimeModel->VertexCount = static_cast<UINT>(vertices.size());
+                runtimeModel->UploadContext = Bootstrap.GetDeviceContext();
                 runtimeModel->VertexBufferBytes = vertexBufferDescription.ByteWidth;
             }
 
@@ -1687,8 +1711,16 @@ PSInput VSMain(VSInput input) {
             throw std::invalid_argument("Runtime model must be provided for release.");
         }
 
+        auto* win32Model = dynamic_cast<Win32RuntimeModel*>(model);
+        if (!win32Model) {
+            throw std::invalid_argument("The model does not belong to the Windows renderer.");
+        }
+        for (const auto& entry : AnimationGpuSkins) {
+            if (entry.second->GetTarget() == std::addressof(win32Model->VertexBuffer)) {
+                throw std::logic_error("Detach the GPU skin before releasing its runtime model instance");
+            }
+        }
         const std::string modelId = model->get_Id().raw();
-        Win32RuntimeModel* win32Model = static_cast<Win32RuntimeModel*>(model);
         RuntimeRenderDiagnostics::RecordAssetReleaseRequested(
             "model",
             modelId,
@@ -1721,6 +1753,9 @@ PSInput VSMain(VSInput input) {
             win32Model->IndexBufferBytes = 0;
         }
 
+        // The scene table releases the final owner. Static batches retain their
+        // own shared geometry while Core disposes submeshes and deletes the model.
+        ::RenderManager3D::ReleaseModel(model);
         RuntimeRenderDiagnostics::RecordAssetReleaseCompleted(
             "model",
             modelId,
@@ -1833,6 +1868,7 @@ PSInput VSMain(VSInput input) {
 
     /// Draws cameras assigned to the selected host view in camera order, retaining shared cameras.
     void Win32RenderManager3D::Draw() {
+        LastSurfaceDrawCalls = 0;
         StaticSourceDraws=0;StaticBatchDraws=0;StaticBatchRebuilds=0;
         if (!IsAlphaModeConfigured) {
             throw std::logic_error("The Windows 3D render bridge alpha mode must be configured before the first Draw.");
@@ -2407,7 +2443,7 @@ PSInput VSMain(VSInput input) {
                 if(!SsgiCaptureActive) ApplyMaterialOutput(runtimeMaterial);
 #ifdef HELENGINE_LIGHTMAP
                 const auto* lightmapDraw=SceneLightmap && ActiveToonPass && !IsShadowPassActive && !SsgiCaptureActive ? SceneLightmap->Bind(context,CurrentLightmapCamera,drawable,submeshIndex) : nullptr;
-                if(lightmapDraw) {ActiveToonPass->BindLightmapGeometry(context,runtimeMaterial);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);context->Draw(lightmapDraw->Count,0);Win32SceneLightmap::Unbind(context);context->IASetVertexBuffers(0,1,&vertexBuffer,&stride,&offset);continue;}
+                if(lightmapDraw) {ActiveToonPass->BindLightmapGeometry(context,runtimeMaterial);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);context->Draw(lightmapDraw->Count,0);++LastSurfaceDrawCalls;Win32SceneLightmap::Unbind(context);context->IASetVertexBuffers(0,1,&vertexBuffer,&stride,&offset);continue;}
 #endif
                 context->IASetPrimitiveTopology(ResolveDirectXTopology(submesh));
                 if(SubmittedStaticBatch)ActiveToonPass->BindStaticBatchVertex(context);
@@ -2421,6 +2457,7 @@ PSInput VSMain(VSInput input) {
                 } else {
                     context->Draw(static_cast<UINT>(elementCount), static_cast<UINT>(startElement));
                 }
+                ++LastSurfaceDrawCalls;
                 }
 #ifdef HELENGINE_VOXEL_GI
                 if(ActiveToonPass!=nullptr) {

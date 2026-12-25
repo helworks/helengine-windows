@@ -14,7 +14,7 @@ option(HELENGINE_ENABLE_VOXEL_GI "Compile the optional portable voxel transport 
 set(HELENGINE_VOXEL_GI_ROOT "" CACHE PATH "Explicit source path to the optional helengine.gi.native module.")
 option(HELENGINE_ENABLE_LIGHTMAP "Compile the optional saved lightmap consumer and snapshot exporter." OFF)
 set(HELENGINE_LIGHTMAP_ROOT "" CACHE PATH "Explicit portable lightmap tooling source module.")
-set_property(CACHE HELENGINE_WINDOWS_RENDER_BACKEND PROPERTY STRINGS DirectX11 Vulkan)
+set_property(CACHE HELENGINE_WINDOWS_RENDER_BACKEND PROPERTY STRINGS DirectX11 DirectX9 Vulkan)
 set_property(CACHE HELENGINE_WINDOWS_NATIVE_PROFILE PROPERTY STRINGS Debug Release Profiler)
 
 if(NOT HELENGINE_WINDOWS_NATIVE_PROFILE STREQUAL "Debug" AND NOT HELENGINE_WINDOWS_NATIVE_PROFILE STREQUAL "Release" AND NOT HELENGINE_WINDOWS_NATIVE_PROFILE STREQUAL "Profiler")
@@ -56,14 +56,21 @@ if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
     endif()
 endif()
 
+if(NOT HELENGINE_WINDOWS_RENDER_BACKEND MATCHES "^(DirectX11|DirectX9|Vulkan)$")
+    message(FATAL_ERROR "HELENGINE_WINDOWS_RENDER_BACKEND must be DirectX11, DirectX9 or Vulkan.")
+endif()
 if(NOT HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
-    message(FATAL_ERROR "Only the DirectX11 bootstrap scaffold exists today. Add the Vulkan path before selecting that backend.")
+    if(NOT HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
+        message(FATAL_ERROR "DirectX9 and Vulkan require the generated C++ Core.")
+    endif()
+    if(HELENGINE_ENABLE_VOXEL_GI OR HELENGINE_ENABLE_LIGHTMAP)
+        message(FATAL_ERROR "The Windows voxel GI and lightmap integrations currently require DirectX11.")
+    endif()
 endif()
 
 set(HELENGINE_WINDOWS_SOURCES
     src/helengine_windows.manifest
     src/main.cpp
-    src/platform/windows/win32/win32_debug_rest.cpp
     src/platform/windows/win32/win32_frame_harness.cpp
     src/platform/windows/runtime/runtime_memory_diagnostics_provider.cpp
     src/platform/windows/runtime/runtime_memory_snapshot.cpp
@@ -84,35 +91,63 @@ set(HELENGINE_WINDOWS_SOURCES
     src/platform/windows/win32/win32_exit_request.cpp
     src/platform/windows/win32/win32_idle_frame_pacer.cpp
     src/platform/windows/win32/win32_idle_throttle_settings.cpp
-    src/platform/windows/win32/win32_overlay_hit_test_controller.cpp
     src/platform/windows/win32/win32_additional_window_settings.cpp
-    src/platform/windows/win32/win32_secondary_window.cpp
     src/platform/windows/win32/win32_desktop_host.cpp
     src/platform/windows/win32/win32_window.cpp
     src/platform/windows/win32/win32_window_mode_names.cpp
     src/platform/windows/win32/win32_window_mode_settings.cpp
     src/platform/windows/win32/win32_window_style.cpp
-    src/platform/windows/directx11/directx11_back_buffer_capture.cpp
-    src/platform/windows/directx11/directx11_bootstrap.cpp
-    src/platform/windows/directx11/directx11_pipeline_trace.cpp
-    src/platform/windows/directx11/directx11_output_attachments.cpp
-    src/platform/windows/directx11/directx11_texture_preview.cpp
-    src/platform/windows/directx11/directx11_shader_compilation.cpp
-    src/platform/windows/directx11/directx11_preview_processor.cpp
-    src/platform/windows/directx11/directx11_hit_test_sampler.cpp
-    src/platform/windows/directx11/directx11_host_fingerprint.cpp
-    src/platform/windows/directx11/directx11_hresult_formatter.cpp
-    src/platform/windows/directx11/directx11_presenter.cpp
 )
+
+# Keep the Win32 host, input, audio and generated Core independent of the selected device.
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+    list(APPEND HELENGINE_WINDOWS_SOURCES
+        src/platform/windows/win32/win32_debug_rest.cpp
+        src/platform/windows/win32/win32_overlay_hit_test_controller.cpp
+        src/platform/windows/win32/win32_secondary_window.cpp
+        src/platform/windows/directx11/directx11_back_buffer_capture.cpp
+        src/platform/windows/directx11/directx11_bootstrap.cpp
+        src/platform/windows/directx11/directx11_pipeline_trace.cpp
+        src/platform/windows/directx11/directx11_output_attachments.cpp
+        src/platform/windows/directx11/directx11_texture_preview.cpp
+        src/platform/windows/directx11/directx11_shader_compilation.cpp
+        src/platform/windows/directx11/directx11_preview_processor.cpp
+        src/platform/windows/directx11/directx11_hit_test_sampler.cpp
+        src/platform/windows/directx11/directx11_host_fingerprint.cpp
+        src/platform/windows/directx11/directx11_hresult_formatter.cpp
+        src/platform/windows/directx11/directx11_presenter.cpp
+    )
+elseif(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX9")
+    add_subdirectory(src/platform/windows/directx9 EXCLUDE_FROM_ALL)
+elseif(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "Vulkan")
+    if(DEFINED ENV{HELENGINE_SOURCE_ROOT})
+        set(vulkan_default "$ENV{HELENGINE_SOURCE_ROOT}/engine/helengine.vulkan/native")
+    else()
+        set(vulkan_default "${CMAKE_CURRENT_SOURCE_DIR}/../helengine/engine/helengine.vulkan/native")
+    endif()
+    file(TO_CMAKE_PATH "${vulkan_default}" vulkan_default)
+    set(HELENGINE_WINDOWS_VULKAN_ROOT "${vulkan_default}" CACHE PATH "Helengine portable Vulkan module")
+    if(NOT EXISTS "${HELENGINE_WINDOWS_VULKAN_ROOT}/CMakeLists.txt")
+        message(FATAL_ERROR "Set HELENGINE_WINDOWS_VULKAN_ROOT to the Helengine native Vulkan module.")
+    endif()
+    add_subdirectory("${HELENGINE_WINDOWS_VULKAN_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/helengine-vulkan" EXCLUDE_FROM_ALL)
+    if(NOT TARGET helengine_vulkan_bridge)
+        message(FATAL_ERROR "Vulkan requires the generated RenderCommandList2D Core contract.")
+    endif()
+    list(APPEND HELENGINE_WINDOWS_SOURCES src/platform/windows/vulkan/win32_vulkan_bootstrap.cpp)
+endif()
 
 if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
     list(APPEND HELENGINE_WINDOWS_SOURCES
         src/platform/windows/win32/win32_audio_backend.cpp
         src/platform/windows/win32/win32_input_bridge.cpp
-        src/platform/windows/win32/win32_render_bridge.cpp
-        src/platform/windows/win32/win32_camera_toon_pass.cpp
-        src/platform/windows/win32/win32_scene_ssgi.cpp
     )
+    if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+        list(APPEND HELENGINE_WINDOWS_SOURCES
+            src/platform/windows/win32/win32_render_bridge.cpp
+            src/platform/windows/win32/win32_camera_toon_pass.cpp
+            src/platform/windows/win32/win32_scene_ssgi.cpp)
+    endif()
 
     list(APPEND HELENGINE_WINDOWS_SOURCES "${HELENGINE_CORE_TRANSLATION_UNIT}")
 
@@ -134,13 +169,13 @@ if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
 endif()
 
 # Native app services are linked only when the generated Core exposes their contracts.
-if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/ISystemTextBackend.hpp")
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11" AND HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/ISystemTextBackend.hpp")
     list(APPEND HELENGINE_WINDOWS_SOURCES
         src/platform/windows/services/win32_system_text_backend.cpp
         src/platform/windows/services/win32_ui_services.cpp
         src/platform/windows/services/win32_text_entry_session.cpp)
 endif()
-if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11" AND HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE
     AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IUserFileBackend.hpp"
     AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IImageDecodeBackend.hpp"
     AND EXISTS "${HELENGINE_CORE_CPP_ROOT}/IUiEnvironmentBackend.hpp"
@@ -248,12 +283,23 @@ if(HELENGINE_WINDOWS_INCLUDE_GENERATED_CORE)
     target_include_directories(helengine_windows PRIVATE ${HELENGINE_CORE_CPP_ROOT})
 endif()
 
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+    target_compile_definitions(helengine_windows PRIVATE HELENGINE_WINDOWS_DIRECTX11=1)
+    target_link_libraries(helengine_windows PRIVATE
+        d3d11
+        d3dcompiler
+        dcomp
+        dxgi
+    )
+elseif(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX9")
+    target_compile_definitions(helengine_windows PRIVATE HELENGINE_WINDOWS_DIRECTX9=1)
+    target_link_libraries(helengine_windows PRIVATE helengine_directx9)
+else()
+    target_compile_definitions(helengine_windows PRIVATE HELENGINE_WINDOWS_VULKAN=1)
+    target_link_libraries(helengine_windows PRIVATE helengine_vulkan_bridge)
+endif()
 target_link_libraries(helengine_windows PRIVATE
-    d3d11
-    d3dcompiler
     dbghelp
-    dcomp
-    dxgi
     psapi
     shell32
     user32
@@ -501,7 +547,10 @@ target_link_libraries(helengine_windows_gpu_skin_tests PRIVATE d3d11 d3dcompiler
 
 # The approved SDR transform is immutable data embedded in every executable owning a toon pass.
 configure_file(src/platform/windows/directx11/color/aces_sdr.rc.in "${CMAKE_CURRENT_BINARY_DIR}/aces_sdr.rc" @ONLY)
-foreach(aces_target helengine_windows helengine_windows_toon_tests helengine_windows_material_culling_tests
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+    target_sources(helengine_windows PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/aces_sdr.rc")
+endif()
+foreach(aces_target helengine_windows_toon_tests helengine_windows_material_culling_tests
         helengine_windows_material_alpha_tests helengine_windows_metallic_sun_tests helengine_windows_hdr_output_tests)
     target_sources(${aces_target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/aces_sdr.rc")
 endforeach()
@@ -529,7 +578,10 @@ target_include_directories(helengine_windows_temporal PUBLIC src third_party/str
 target_compile_features(helengine_windows_temporal PUBLIC cxx_std_20)
 target_compile_definitions(helengine_windows_temporal PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(helengine_windows_temporal PUBLIC d3d11 dxgi)
-foreach(temporal_target helengine_windows helengine_windows_desktop_tests helengine_windows_pointer_tests helengine_windows_hdr_composition_tests)
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+    target_link_libraries(helengine_windows PRIVATE helengine_windows_temporal)
+endif()
+foreach(temporal_target helengine_windows_desktop_tests helengine_windows_pointer_tests helengine_windows_hdr_composition_tests)
     target_link_libraries(${temporal_target} PRIVATE helengine_windows_temporal)
 endforeach()
 
@@ -569,7 +621,9 @@ add_custom_target(helengine_windows_stage_streamline
         "-DSTREAMLINE_OUTPUT_ROOT=$<TARGET_FILE_DIR:helengine_windows_dlss_tests>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageStreamline.cmake"
     VERBATIM)
-add_dependencies(helengine_windows helengine_windows_stage_streamline)
+if(HELENGINE_WINDOWS_RENDER_BACKEND STREQUAL "DirectX11")
+    add_dependencies(helengine_windows helengine_windows_stage_streamline)
+endif()
 add_dependencies(helengine_windows_dlss_tests helengine_windows_stage_streamline)
 
 add_executable(helengine_windows_gpu_budget_pacing_tests EXCLUDE_FROM_ALL tests/gpu_budget_pacing_tests.cpp)

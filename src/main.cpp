@@ -5,7 +5,7 @@
 
 /// Boots the packaged Windows player through the GUI subsystem entrypoint.
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    if (helengine::windows::Win32FrameHarness::Enabled()) {
+    if (helengine::windows::Win32FrameHarness::Enabled() && !helengine::windows::Win32FrameHarness::UseDx9HiddenWindow()) {
         // Give only this thread a process-lifetime private desktop, with no permission to activate it.
         const auto name = L"HelEngineHarness-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
         HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,

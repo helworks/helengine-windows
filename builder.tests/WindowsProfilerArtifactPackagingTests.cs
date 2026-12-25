@@ -255,9 +255,10 @@ public sealed class WindowsProfilerArtifactPackagingTests {
         /// <param name="generatedCoreCppRootPath">Unused generated C++ root supplied by the builder.</param>
         /// <param name="stagedCodeRootPath">Unused staged code root supplied by the builder.</param>
         /// <param name="profile">Unused typed native profile supplied by the builder.</param>
+        /// <param name="graphics">Selected native renderer supplied by the builder.</param>
         /// <param name="cancellationToken">Unused cancellation token supplied by the builder.</param>
         /// <returns>The executable and optional PDB paths produced by this synthetic build.</returns>
-        public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, CancellationToken cancellationToken) {
+        public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, WindowsGraphicsBuilder graphics, CancellationToken cancellationToken) {
             Directory.CreateDirectory(buildRoot);
             string executablePath = Path.Combine(buildRoot, "helengine_windows.exe");
             string pdbPath = Path.ChangeExtension(executablePath, ".pdb");

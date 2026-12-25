@@ -1,9 +1,18 @@
 #include "platform/windows/win32/win32_frame_harness.hpp"
+#include "platform/windows/win32/win32_frame_mailbox.hpp"
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_window.hpp"
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
 #include "platform/windows/directx11/directx11_bootstrap.hpp"
 #include "platform/windows/directx11/directx11_pipeline_trace.hpp"
 #include "platform/windows/directx11/directx11_back_buffer_capture.hpp"
+#else
+#if defined(HELENGINE_WINDOWS_VULKAN)
+#include "platform/windows/vulkan/win32_vulkan_bootstrap.hpp"
+#else
+#include "platform/windows/directx9/directx9_bootstrap.hpp"
+#endif
+#endif
 
 #if __has_include("Core.hpp")
 #include "Core.hpp"
@@ -15,10 +24,16 @@
 #endif
 #include <cmath>
 #include <iomanip>
+#include <intrin.h>
 #include <sstream>
 #include <stdexcept>
 
 namespace helengine::windows {
+    /// <summary>Keep a distinct call site in the PE, independent of the debugger's stop thread.</summary>
+    __declspec(noinline) void Win32FrameHarness::ObserveUpdate() {
+        UpdatePc = _ReturnAddress();
+    }
+
     namespace {
         /// <summary>Write diagnostics-free replies to the inherited pipe only, including partial writes.</summary>
         void WriteReply(const void* bytes, size_t length) {
@@ -57,9 +72,7 @@ namespace helengine::windows {
         }
 
         /// <summary>Forward the exact resolved top-down BGRA pixels, without showing or advancing the player.</summary>
-        void SendFrame(DirectX11Bootstrap& output, uint64_t frame) {
-            int width, height;
-            auto pixels = DirectX11BackBufferCapture(output).ReadBgra(width, height);
+        void SendFrame(const std::vector<uint8_t>& pixels, int width, int height, uint64_t frame) {
             std::string header = "{\"frame\":" + std::to_string(frame) + ",\"width\":" + std::to_string(width)
                 + ",\"height\":" + std::to_string(height) + ",\"bytes\":" + std::to_string(pixels.size()) + "}\n";
             WriteReply(header.data(), header.size());
@@ -149,6 +162,8 @@ namespace helengine::windows {
 
     /// <summary>Apply commands at update boundaries. A step reply always follows its final successful draw.</summary>
     void Win32Application::RunFrameHarness() {
+        Win32FrameMailbox mailbox;
+        Win32FrameHarness::ObserveUpdates = mailbox.Enabled();
         uint64_t frame = 0;
         bool paused = true;
         std::string command;
@@ -165,7 +180,9 @@ namespace helengine::windows {
             std::string op;
             args >> op;
             int count = 0, key, x, y, button;
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             std::unique_ptr<DirectX11PipelineTrace> trace;
+#endif
             if (command.empty()) {
                 count = 1;
             } else if (command == "quit") {
@@ -173,10 +190,13 @@ namespace helengine::windows {
             } else if (command == "pause" || command == "resume") {
                 paused = command == "pause";
             } else if (command == "frame" && frame > 0) {
-                SendFrame(*Bootstrap, frame);
+                int width, height;
+                auto pixels = ReadCurrentFrame(width, height);
+                SendFrame(pixels, width, height, frame);
                 continue;
 #if __has_include("Core.hpp")
             } else if (command == "gpu" && paused && IsStartupSceneReady() && IsRenderedOutputReady()) {
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 try {
                     trace = std::make_unique<DirectX11PipelineTrace>(*Bootstrap);
                 } catch (const std::runtime_error&) {
@@ -185,6 +205,11 @@ namespace helengine::windows {
                     continue;
                 }
                 count = 1;
+#else
+                constexpr std::string_view error = "{\"error\":\"D3D11 counters unavailable on this renderer\"}\n";
+                WriteReply(error.data(), error.size());
+                continue;
+#endif
             } else if (command == "labels" && paused && IsStartupSceneReady() && InspectLabels(EngineCore, frame)) {
                 continue;
             } else if ((op == "entity" || op == "position") && paused && IsStartupSceneReady() &&
@@ -211,8 +236,23 @@ namespace helengine::windows {
                 if (index && (!PumpMessages() || !PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, nullptr, nullptr))) {
                     return;
                 }
+                Win32FrameHarness::UpdatePc = nullptr;
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 RenderFrame(trace.get());
+#else
+                RenderFrame();
+#endif
                 ++frame;
+#if __has_include("Core.hpp")
+                if (mailbox.Enabled()) {
+                    if (!EngineCore || !Win32FrameHarness::UpdatePc) {
+                        throw std::runtime_error("Missing update witness for frame publication.");
+                    }
+                    int width, height;
+                    auto pixels = ReadCurrentFrame(width, height);
+                    mailbox.Publish(pixels, width, height, frame, EngineCore->get_TotalElapsedSeconds(), Win32FrameHarness::UpdatePc);
+                }
+#endif
                 if (op == "ready" && IsStartupSceneReady() && IsRenderedOutputReady()) { break; }
             }
             if (command.empty()) { continue; }
@@ -231,10 +271,12 @@ namespace helengine::windows {
                 first = false;
             }
             reply << ']';
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             if (trace) {
                 reply << ",\"gpu\":";
                 trace->WriteJson(*Bootstrap, reply);
             }
+#endif
             reply << "}\n";
             const auto line = reply.str();
             WriteReply(line.data(), line.size());

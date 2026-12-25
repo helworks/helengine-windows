@@ -24,6 +24,7 @@ class CameraClearSettings;
 class CameraComponent;
 class Asset;
 class Core;
+class LogEntry;
 class FontAsset;
 class MeshComponent;
 class PlatformInfo;
@@ -35,6 +36,8 @@ class SceneAsset;
 class float4;
 
 namespace helengine::windows {
+    class DirectX9Bootstrap;
+    class Win32VulkanBootstrap;
     class DirectX11BackBufferCapture;
     class DirectX11Bootstrap;
     class DirectX11PipelineTrace;
@@ -68,19 +71,28 @@ namespace helengine::windows {
         /// Releases native bootstrap objects after the application loop finishes.
         ~Win32Application();
 
-        /// Boots the Win32 window and DirectX11 loop and returns the process exit code.
+        /// Boots the native Windows player chosen at build time.
         int Run();
 
     private:
         /// <summary>Drives the private renderer from a single inherited command stream without presenting it.</summary>
         void RunFrameHarness();
 
+        /// Reads one already completed game frame without presenting it or advancing simulation.
+        std::vector<uint8_t> ReadCurrentFrame(int& width, int& height) const;
+
         /// Keeps binary stdout independent of diagnostic output for inherited stdio sessions.
         Win32BinaryStdio BinaryStdio;
+#if __has_include("Core.hpp") && __has_include("LogEntry.hpp")
+        /// <summary>Nonzero only while the diagnostic sink is attached to this player's main thread.</summary>
+        DWORD CoreMessageThread = 0;
+        /// <summary>Forwards Core messages with completed presentation counters to the inherited diagnostic pipe.</summary>
+        void ForwardCoreMessage(::LogEntry entry);
+#endif
         /// Creates the main native window for the player host.
         void CreateMainWindow();
 
-        /// Creates the DirectX11 device and presentation resources for the main window.
+        /// Creates the selected renderer and presentation resources for the main window.
         void CreateGraphicsBootstrap();
 
         /// Initializes explicitly configured secondary views before the shared core starts.
@@ -383,6 +395,13 @@ namespace helengine::windows {
         /// Stores the main native window instance.
         std::unique_ptr<Win32Window> MainWindow;
 
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+        /// The hardware D3D9 device must outlive all generated render managers.
+        std::unique_ptr<DirectX9Bootstrap> Bootstrap;
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+        /// Owns the Win32 surface and the portable low-level Vulkan renderer.
+        std::unique_ptr<Win32VulkanBootstrap> Bootstrap;
+#else
         /// Stores the DirectX11 device and swap-chain bootstrap.
         std::unique_ptr<DirectX11Bootstrap> Bootstrap;
 
@@ -391,10 +410,12 @@ namespace helengine::windows {
 
         /// Counts primary presentations independently of the finite multi-window host-frame limit.
         int MultiWindowPrimaryFrames = 0;
+#endif
 
         /// Stores startup monitor coverage for primary desktop mode, with the primary display first.
         std::vector<RECT> DesktopMonitorRectangles;
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         /// Keeps the multi-window lifecycle active after the last secondary view closes.
         bool MultipleWindowsEnabled = false;
 
@@ -412,6 +433,7 @@ namespace helengine::windows {
         /// frame and toggles the overlay window's click-through from it; only created in overlay mode, null otherwise.
         /// Declared after Bootstrap so it is destroyed before the device it samples.
         std::unique_ptr<Win32OverlayHitTestController> OverlayHitTestController;
+#endif
 
         /// Stores the process exit code requested by the Windows message loop.
         int ExitCode;
@@ -419,11 +441,17 @@ namespace helengine::windows {
         /// Stores the generated engine core instance when the host is built with generated core support.
         Core* EngineCore;
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         /// Stores the generated 3D render manager used by the engine core.
         Win32RenderManager3D* EngineRenderManager3D;
 
         /// Stores the generated 2D render manager used by the engine core.
         Win32RenderManager2D* EngineRenderManager2D;
+#else
+        /// Native managers implement the common generated Core render interfaces.
+        ::RenderManager3D* EngineRenderManager3D;
+        ::RenderManager2D* EngineRenderManager2D;
+#endif
 
         /// Stores the generated audio backend used by the engine core.
         Win32AudioBackend* EngineAudioBackend;
@@ -485,8 +513,28 @@ namespace helengine::windows {
         /// Stores the opt-in regression command-line options parsed once at startup; empty when the player runs without arguments.
         Win32CommandLineOptions CommandLineOptions;
 
+        /// Monotonic start of this player instance, including engine and first scene initialization.
+        const std::chrono::steady_clock::time_point PlayerMeasurementStart = std::chrono::steady_clock::now();
+        /// Successful primary-window presents seen in a bounded --frames run.
+        int SuccessfulPresents = 0;
+        /// Successful presents containing an initialized scene and rendered output.
+        int ReadyPresents = 0;
+        /// Nanoseconds since creation of this instance immediately after the first successful Present.
+        std::int64_t FirstPresentNs = 0;
+        /// Nanoseconds since creation immediately after the latest successful Present.
+        std::int64_t LastPresentNs = 0;
+        /// Time of the first successfully presented scene with actual drawing.
+        std::int64_t FirstDrawnPresentNs = 0;
+        /// Time of the last successfully presented scene with actual drawing.
+        std::int64_t LastDrawnPresentNs = 0;
+        /// Largest interval between successful primary-window presents, including loading.
+        std::int64_t LongestPresentGapNs = 0;
         /// Counts frames that reached Presenter->RenderFrame() while --frames is active, used to honor the frame limit and pick the capture frame; never advanced without --frames.
         int RenderedFrameCount;
+        /// Raw stage timestamps and counters in the order expected by the native harness.
+        using StageRow = std::array<long long, 10>;
+        /// An empty buffer means no opt-in trace. The application owns the lifetime of all rows.
+        std::vector<StageRow> StageRows;
 
         /// Tracks display/DPI events for every window, independently of whether idle frame pacing is enabled.
         std::unique_ptr<Win32ActivityTracker> ActivityTracker;

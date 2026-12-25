@@ -17,6 +17,30 @@ namespace helengine.windows.builder.tests;
 /// </summary>
 [Collection(ProcessCurrentDirectoryCollection.Name)]
 public class WindowsPlatformAssetBuilderTests {
+    /// <summary>The desktop builder preserves shader-owned bytes and still cooks the standard material schema.</summary>
+    [Fact]
+    public void MaterialPolicyKeepsStandardCookingAndPreservesCustomShaders() {
+        WindowsPlatformAssetBuilder builder = new();
+        var policy = Assert.IsAssignableFrom<helengine.baseplatform.Builders.IPlatformRawShaderMaterialPackagingPolicy>(builder);
+        Assert.True(policy.PreserveAuthoredShaderMaterialPayloads);
+        Assert.True(policy.CookStandardShaderMaterials);
+        Assert.Equal(helengine.baseplatform.Definitions.RuntimeMaterialResolutionMode.RawShaderBacked,
+            builder.Definition.RuntimeGenerationContract.MaterialResolutionMode);
+    }
+
+    /// <summary>The Windows cook registry exposes its player compilers without a Linux builder or live GPU.</summary>
+    [Fact]
+    public void RegisterShaderBackends_CanRunTwiceInTheSameCatalog() {
+        WindowsPlatformAssetBuilder builder = new();
+        var registry = new ShaderBackendRegistry();
+        Assert.Throws<ArgumentNullException>(() => builder.RegisterShaderBackends(null));
+        builder.RegisterShaderBackends(registry);
+        builder.RegisterShaderBackends(registry);
+        Assert.True(registry.ContainsTarget(ShaderCompileTarget.DirectX9));
+        Assert.True(registry.ContainsTarget(ShaderCompileTarget.Vulkan));
+        Assert.False(registry.ContainsTarget(ShaderCompileTarget.Metal));
+    }
+
     /// <summary>
     /// Verifies the builder exposes the expected Windows metadata.
     /// </summary>
@@ -66,6 +90,7 @@ public class WindowsPlatformAssetBuilderTests {
 
         PlatformMaterialSchemaDefinition schema = Assert.Single(builder.Definition.MaterialSchemas, materialSchema => materialSchema.SchemaId == "standard-shader");
 
+        Assert.Equal(new[] { "directx11", "directx9", "vulkan" }, schema.GraphicsProfileIds);
         Assert.Collection(schema.Fields,
             field => {
                 Assert.Equal("use-custom-shader", field.FieldId);
@@ -92,9 +117,39 @@ public class WindowsPlatformAssetBuilderTests {
                 Assert.True(field.Required);
             },
             field => {
+                Assert.Equal("alpha-mode", field.FieldId);
+                Assert.Equal(PlatformMaterialFieldKind.Choice, field.FieldKind);
+                Assert.Equal("opaque", field.DefaultValue);
+                Assert.False(field.Required);
+            },
+            field => {
+                Assert.Equal("double-sided", field.FieldId);
+                Assert.Equal(PlatformMaterialFieldKind.Boolean, field.FieldKind);
+                Assert.Equal("false", field.DefaultValue);
+                Assert.False(field.Required);
+            },
+            field => {
                 Assert.Equal("base-color", field.FieldId);
                 Assert.Equal(PlatformMaterialFieldKind.Color, field.FieldKind);
                 Assert.Equal("#ffffff", field.DefaultValue);
+                Assert.False(field.Required);
+            },
+            field => {
+                Assert.Equal("emissive-color", field.FieldId);
+                Assert.Equal(PlatformMaterialFieldKind.Color, field.FieldKind);
+                Assert.Equal("#00000000", field.DefaultValue);
+                Assert.False(field.Required);
+            },
+            field => {
+                Assert.Equal("emissive-intensity", field.FieldId);
+                Assert.Equal(PlatformMaterialFieldKind.Text, field.FieldKind);
+                Assert.Equal("1.0", field.DefaultValue);
+                Assert.False(field.Required);
+            },
+            field => {
+                Assert.Equal("emissive-texture-id", field.FieldId);
+                Assert.Equal(PlatformMaterialFieldKind.AssetReference, field.FieldKind);
+                Assert.Equal(string.Empty, field.DefaultValue);
                 Assert.False(field.Required);
             },
             field => {
@@ -520,8 +575,13 @@ public class WindowsPlatformAssetBuilderTests {
     /// <summary>
     /// Verifies the builder runs the native Windows build step and copies the produced executable into the output root.
     /// </summary>
-    [Fact]
-    public async Task BuildAsync_runs_the_native_build_step_and_copies_the_executable() {
+    /// <param name="graphicsId">Graphics profile persisted on the Windows project.</param>
+    /// <param name="backend">Expected native renderer selected without changing the game.</param>
+    [Theory]
+    [InlineData("directx11", "DirectX11")]
+    [InlineData("directx9", "DirectX9")]
+    [InlineData("vulkan", "Vulkan")]
+    public async Task BuildAsync_runs_the_native_build_step_and_copies_the_executable(string graphicsId, string backend) {
         string workingRoot = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         string outputRoot = Path.Combine(workingRoot, "out");
         string sourceRoot = Path.Combine(workingRoot, "project");
@@ -576,7 +636,7 @@ public class WindowsPlatformAssetBuilderTests {
                 outputRoot,
                 Path.Combine(workingRoot, "tmp"),
                 "debug",
-                "directx11",
+                graphicsId,
                 string.Empty,
                 new Dictionary<string, string>(),
                 new Dictionary<string, string> {
@@ -598,7 +658,13 @@ public class WindowsPlatformAssetBuilderTests {
             Assert.Empty(diagnosticReporter.Diagnostics);
             Assert.True(progressReporter.Updates.Count >= 3);
             Assert.True(nativeBuildExecutor.WasCalled);
-            Assert.Equal(nativeCacheRoot, nativeBuildExecutor.BuildRoot);
+            Assert.Equal(graphicsId == "directx11" ? nativeCacheRoot : Path.Combine(nativeCacheRoot, graphicsId), nativeBuildExecutor.BuildRoot);
+            Assert.Equal(backend, nativeBuildExecutor.Graphics.Backend);
+            Assert.Equal(graphicsId == "vulkan", File.Exists(Path.Combine(outputRoot, "shaders", "quad.frag.spv")));
+            Assert.Equal(WindowsNativeBuildProfile.Debug, nativeBuildExecutor.Profile);
+            using var receipt = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(workingRoot, "tmp", "windows-build-manifest.json")));
+            Assert.Equal(graphicsId, receipt.RootElement.GetProperty("GraphicsProfileId").GetString());
+            Assert.Equal(backend, receipt.RootElement.GetProperty("RenderBackend").GetString());
             Assert.Equal(Path.Combine(sourceRoot, "code"), nativeBuildExecutor.StagedCodeRootPath);
             Assert.True(File.Exists(Path.Combine(outputRoot, "helengine_windows.exe")));
             Assert.True(File.Exists(Path.Combine(outputRoot, "cooked", "scenes", "main-menu.hasset")));
@@ -787,6 +853,9 @@ public class WindowsPlatformAssetBuilderTests {
         /// </summary>
         public WindowsNativeBuildProfile Profile { get; private set; }
 
+        /// <summary>Gets the renderer passed through the project build request.</summary>
+        public WindowsGraphicsBuilder Graphics { get; private set; }
+
         /// <summary>
         /// Runs the fake native build step and returns a synthetic executable path.
         /// </summary>
@@ -795,18 +864,23 @@ public class WindowsPlatformAssetBuilderTests {
         /// <param name="generatedCoreCppRootPath">Generated core root provided by the builder.</param>
         /// <param name="stagedCodeRootPath">Staged generated code-module root provided by the builder.</param>
         /// <param name="profile">Typed native profile provided by the builder.</param>
+        /// <param name="graphics">Selected graphics backend captured for the build.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>Paths to the synthetic native player artifacts.</returns>
-        public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, CancellationToken cancellationToken) {
+        public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, WindowsGraphicsBuilder graphics, CancellationToken cancellationToken) {
             WasCalled = true;
             RepositoryRoot = repositoryRoot;
             BuildRoot = buildRoot;
             GeneratedCoreCppRootPath = generatedCoreCppRootPath;
             StagedCodeRootPath = stagedCodeRootPath;
             Profile = profile;
+            Graphics = graphics;
 
             Directory.CreateDirectory(buildRoot);
             string executablePath = Path.Combine(buildRoot, "helengine_windows.exe");
+            if (graphics == WindowsGraphicsBuilder.Vulkan) {
+                WindowsVulkanRuntimePackagingTests.WriteModules(buildRoot);
+            }
             File.WriteAllText(executablePath, "fake executable");
             return new WindowsNativeBuildResult(executablePath, string.Empty);
         }

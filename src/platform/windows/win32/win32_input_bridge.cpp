@@ -1,4 +1,6 @@
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
 #include "platform/windows/win32/win32_debug_rest.hpp"
+#endif
 #include "platform/windows/win32/win32_frame_harness.hpp"
 #include "platform/windows/win32/win32_input_bridge.hpp"
 
@@ -247,12 +249,14 @@ namespace helengine::windows {
             State.set_LeftButton(ToButtonState(Win32FrameHarness::Down ? 1u : 0u, 1u));
             return State;
         }
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         int x, y; bool down;
         if (Win32DebugRest::Pointer(x, y, down)) {
             State.set_X(x); State.set_Y(y);
             State.set_LeftButton(ToButtonState(down ? 1u : 0u, 1u));
             return State;
         }
+#endif
         if (Window == nullptr || Window->GetHandle() == nullptr) {
             return State;
         }

@@ -87,6 +87,12 @@ namespace helengine::windows {
     /// Stores one uploaded mesh resource that can be drawn by the Windows DirectX11 bridge.
     class Win32RuntimeModel : public RuntimeModel {
     public:
+        /// <summary>Uses the renderer's immediate context while the model belongs to that renderer.</summary>
+        ID3D11DeviceContext* UploadContext = nullptr;
+
+        /// <summary>Streams sampled positions and normals without changing the UV or index layout.</summary>
+        bool TryUpdateSkinnedVertices(ModelAsset* pose) override;
+
 #ifdef HELENGINE_VOXEL_GI
         /// <summary>Retains immutable upload geometry only when the optional transport module is compiled.</summary>
         std::shared_ptr<Win32SceneGiMesh> GiMesh;
@@ -333,6 +339,8 @@ namespace helengine::windows {
         void Draw() override;
         /// Reports whether the selected output completed its camera draws without waiting on required shaders.
         bool IsOutputReady() const;
+        /// Counts submitted 3D surface draws for the latest camera pass, excluding clears and cached image copies.
+        int32_t get_LastDrawCallCount() override { return LastSurfaceDrawCalls; }
 
 
         /// Draws one queued mesh for the currently active camera.
@@ -447,6 +455,7 @@ namespace helengine::windows {
 #endif
         /// Resets for each output draw and remains false when any required camera pipeline is pending.
         Win32FrameReadiness OutputReadiness;
+        int32_t LastSurfaceDrawCalls = 0;
 
         /// Owns opt-in resources by exact camera identity; ordinary cameras never enter the toon pipeline.
         std::unordered_map<ICamera*, std::unique_ptr<Win32CameraToonPass>> CameraToonPasses;

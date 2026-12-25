@@ -8,19 +8,19 @@ namespace helengine.windows.builder;
 /// </summary>
 public static class WindowsPlatformDefinitionFactory {
     /// <summary>
-    /// Creates the current Windows DirectX platform definition.
+    /// Creates the native Windows platform definition.
     /// </summary>
     /// <returns>The Windows platform definition.</returns>
     public static PlatformDefinition Create() {
         return new PlatformDefinition(
             "windows",
-            "Windows DirectX",
+            "Windows",
             [
                 new PlatformBuildProfileDefinition(
                     "debug",
                     "Debug",
                     "Debug Windows player build",
-                    "directx11",
+                    WindowsGraphicsBuilder.DirectX11.ProfileId,
                     "default",
                     [
                         new PlatformSettingDefinition(
@@ -45,7 +45,7 @@ public static class WindowsPlatformDefinitionFactory {
                     "release",
                     "Release",
                     "Release Windows player build",
-                    "directx11",
+                    WindowsGraphicsBuilder.DirectX11.ProfileId,
                     "default",
                     [
                         new PlatformSettingDefinition(
@@ -70,7 +70,7 @@ public static class WindowsPlatformDefinitionFactory {
                     "profiler",
                     "Profiler",
                     "Optimized Windows player with generated C++ profiling",
-                    "directx11",
+                    WindowsGraphicsBuilder.DirectX11.ProfileId,
                     "default",
                     [
                         new PlatformSettingDefinition(
@@ -94,40 +94,9 @@ public static class WindowsPlatformDefinitionFactory {
                     })
             ],
             [
-                new PlatformGraphicsProfileDefinition(
-                    "directx11",
-                    "DirectX 11",
-                    "Current Windows rendering backend",
-                    [
-                        new PlatformSettingDefinition(
-                            "default-width",
-                            "Default Width",
-                            PlatformSettingKind.Text,
-                            "1280",
-                            true,
-                            []),
-                        new PlatformSettingDefinition(
-                            "default-height",
-                            "Default Height",
-                            PlatformSettingKind.Text,
-                            "720",
-                            true,
-                            []),
-                        new PlatformSettingDefinition(
-                            "vsync-enabled",
-                            "VSync Enabled",
-                            PlatformSettingKind.Boolean,
-                            "true",
-                            true,
-                            []),
-                        new PlatformSettingDefinition(
-                            "fullscreen-enabled",
-                            "Fullscreen Enabled",
-                            PlatformSettingKind.Boolean,
-                            "false",
-                            true,
-                            [])
-                    ])
+                WindowsGraphicsBuilder.DirectX11.CreateDefinition(),
+                WindowsGraphicsBuilder.DirectX9.CreateDefinition(),
+                WindowsGraphicsBuilder.Vulkan.CreateDefinition()
             ],
             [
                 new PlatformAssetRequirementDefinition(
@@ -145,7 +114,7 @@ public static class WindowsPlatformDefinitionFactory {
                 new PlatformMaterialSchemaDefinition(
                     "standard-shader",
                     "Standard Shader",
-                    ["directx11"],
+                    [WindowsGraphicsBuilder.DirectX11.ProfileId, WindowsGraphicsBuilder.DirectX9.ProfileId, WindowsGraphicsBuilder.Vulkan.ProfileId],
                     [
                         new PlatformMaterialFieldDefinition(
                             "use-custom-shader",

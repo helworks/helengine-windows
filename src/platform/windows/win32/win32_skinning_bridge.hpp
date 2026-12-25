@@ -59,10 +59,8 @@ inline void HelAnimationReleaseInstanceModel(RenderManager3D* renderer, RuntimeM
     if(!renderer || !dynamic_cast<Win32RenderManager3D*>(renderer)) throw std::invalid_argument("Animated model release requires the Windows Direct3D renderer");
     auto* model=dynamic_cast<Win32RuntimeModel*>(instanceModel);
     if(!model) throw std::invalid_argument("Animated model release requires a private Windows model instance");
-    for(const auto& entry:AnimationGpuSkins) if(entry.second->GetTarget()==std::addressof(model->VertexBuffer))
-        throw std::logic_error("Detach the GPU skin before releasing its runtime model instance");
+    // The renderer enforces detachment for both scene and direct releases, then
+    // hands the final object to Core exactly once.
     renderer->ReleaseModel(model);
-    model->Dispose();
-    delete model;
 }
 

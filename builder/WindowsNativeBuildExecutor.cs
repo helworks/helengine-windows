@@ -16,9 +16,10 @@ internal interface IWindowsNativeBuildExecutor {
     /// <param name="generatedCoreCppRootPath">Absolute path to the generated core C++ root.</param>
     /// <param name="stagedCodeRootPath">Absolute path to the staged generated code-module root.</param>
     /// <param name="profile">Validated native Windows player profile.</param>
+    /// <param name="graphics">Native renderer selected by the project's Windows graphics profile.</param>
     /// <param name="cancellationToken">Cancellation token that can stop the native build.</param>
     /// <returns>Paths to the produced native player artifacts.</returns>
-    WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, CancellationToken cancellationToken);
+    WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, WindowsGraphicsBuilder graphics, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -63,9 +64,10 @@ internal sealed class WindowsNativeBuildExecutor : IWindowsNativeBuildExecutor {
     /// <param name="generatedCoreCppRootPath">Absolute path to the generated core C++ root.</param>
     /// <param name="stagedCodeRootPath">Absolute path to the staged generated code-module root.</param>
     /// <param name="profile">Validated native Windows player profile.</param>
+    /// <param name="graphics">Native renderer selected by the project's Windows graphics profile.</param>
     /// <param name="cancellationToken">Cancellation token that can stop the native build.</param>
     /// <returns>Paths to the produced native player artifacts.</returns>
-    public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, CancellationToken cancellationToken) {
+    public WindowsNativeBuildResult Build(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, WindowsNativeBuildProfile profile, WindowsGraphicsBuilder graphics, CancellationToken cancellationToken) {
         if (string.IsNullOrWhiteSpace(repositoryRoot)) {
             throw new ArgumentException("Repository root must be provided.", nameof(repositoryRoot));
         }
@@ -86,7 +88,7 @@ internal sealed class WindowsNativeBuildExecutor : IWindowsNativeBuildExecutor {
 
         RunProcess(
             "cmd.exe",
-            BuildConfigureArguments(repositoryRoot, buildRoot, generatedCoreCppRootPath, stagedCodeRootPath, vsDevCmdPath, profile),
+            BuildConfigureArguments(repositoryRoot, buildRoot, generatedCoreCppRootPath, stagedCodeRootPath, vsDevCmdPath, profile, graphics),
             repositoryRoot,
             Path.Combine(buildRoot, "native-configure.log"),
             cancellationToken);
@@ -98,12 +100,12 @@ internal sealed class WindowsNativeBuildExecutor : IWindowsNativeBuildExecutor {
             Path.Combine(buildRoot, "native-build.log"),
             cancellationToken);
 
-        string[] executableCandidates = Directory.GetFiles(buildRoot, "helengine_windows.exe", SearchOption.AllDirectories);
-        if (executableCandidates.Length == 0) {
-            throw new InvalidOperationException($"Native Windows build completed, but no helengine_windows.exe was produced under '{buildRoot}'.");
+        // Ninja writes the selected player here. A recursive search could pick up another renderer's cache.
+        string executablePath = Path.Combine(buildRoot, "helengine_windows.exe");
+        if (!File.Exists(executablePath)) {
+            throw new InvalidOperationException($"Native Windows build completed, but no player was produced at '{executablePath}'.");
         }
 
-        string executablePath = executableCandidates[0];
         string pdbPath = Path.ChangeExtension(executablePath, ".pdb");
         if (profileResolution.PdbRequired && !File.Exists(pdbPath)) {
             throw new InvalidOperationException($"Native Windows profiler build completed, but no PDB was produced for '{executablePath}'.");
@@ -121,15 +123,17 @@ internal sealed class WindowsNativeBuildExecutor : IWindowsNativeBuildExecutor {
     /// <param name="stagedCodeRootPath">Absolute path to the staged generated code-module root.</param>
     /// <param name="vsDevCmdPath">Absolute path to the Visual Studio developer command prompt.</param>
     /// <param name="profile">Validated native Windows player profile.</param>
+    /// <param name="graphics">Native renderer selected by the project's Windows graphics profile.</param>
     /// <returns>Windows command-line arguments for the configure step.</returns>
-    static string BuildConfigureArguments(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, string vsDevCmdPath, WindowsNativeBuildProfile profile) {
+    static string BuildConfigureArguments(string repositoryRoot, string buildRoot, string generatedCoreCppRootPath, string stagedCodeRootPath, string vsDevCmdPath, WindowsNativeBuildProfile profile, WindowsGraphicsBuilder graphics) {
+        ArgumentNullException.ThrowIfNull(graphics);
         WindowsNativeBuildProfileResolution profileResolution = WindowsNativeBuildProfileResolver.Resolve(profile);
         string physicsOverrideArguments = BuildPhysicsOverrideArguments();
         string voxelGiArguments = BuildVoxelGiArguments();
         string lightmapArguments = BuildLightmapArguments();
         return string.Join(" ", [
             "/c",
-            $"call \"{vsDevCmdPath}\" -arch=amd64 -host_arch=amd64 && cmake -S \"{repositoryRoot}\" -B \"{buildRoot}\" -G Ninja -DCMAKE_BUILD_TYPE={profileResolution.CmakeBuildType} -DHELENGINE_WINDOWS_NATIVE_PROFILE={profile} -DHELENGINE_WINDOWS_INCLUDE_GENERATED_CORE=ON -DHELENGINE_CORE_CPP_ROOT=\"{generatedCoreCppRootPath}\" -DHELENGINE_CODE_ROOT=\"{stagedCodeRootPath}\" -DHELENGINE_WINDOWS_RENDER_BACKEND=DirectX11{physicsOverrideArguments}{voxelGiArguments}{lightmapArguments}"
+            $"call \"{vsDevCmdPath}\" -arch=amd64 -host_arch=amd64 && cmake -S \"{repositoryRoot}\" -B \"{buildRoot}\" -G Ninja -DCMAKE_BUILD_TYPE={profileResolution.CmakeBuildType} -DHELENGINE_WINDOWS_NATIVE_PROFILE={profile} -DHELENGINE_WINDOWS_INCLUDE_GENERATED_CORE=ON -DHELENGINE_CORE_CPP_ROOT=\"{generatedCoreCppRootPath}\" -DHELENGINE_CODE_ROOT=\"{stagedCodeRootPath}\" -DHELENGINE_WINDOWS_RENDER_BACKEND={graphics.Backend}{physicsOverrideArguments}{voxelGiArguments}{lightmapArguments}"
         ]);
     }
 
@@ -200,7 +204,7 @@ internal sealed class WindowsNativeBuildExecutor : IWindowsNativeBuildExecutor {
     static string BuildNativeBuildArguments(string buildRoot, string vsDevCmdPath) {
         return string.Join(" ", [
             "/c",
-            $"call \"{vsDevCmdPath}\" -arch=amd64 -host_arch=amd64 && cmake --build \"{buildRoot}\""
+            $"call \"{vsDevCmdPath}\" -arch=amd64 -host_arch=amd64 && cmake --build \"{buildRoot}\" --target helengine_windows"
         ]);
     }
 

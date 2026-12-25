@@ -12,7 +12,7 @@ namespace helengine.windows.builder;
 /// <summary>
 /// Implements the Windows platform asset builder contract.
 /// </summary>
-public sealed class WindowsPlatformAssetBuilder : IPlatformAssetBuilder, IPlatformLayoutTargetProvider {
+public sealed class WindowsPlatformAssetBuilder : IPlatformAssetBuilder, IPlatformLayoutTargetProvider, IShaderBackendRegistryContributor, IPlatformRawShaderMaterialPackagingPolicy {
     /// <summary>
     /// Stable material field identifier used for the authored base color.
     /// </summary>
@@ -76,6 +76,24 @@ public sealed class WindowsPlatformAssetBuilder : IPlatformAssetBuilder, IPlatfo
     /// Gets the typed Windows platform definition exposed to the editor.
     /// </summary>
     public PlatformDefinition Definition { get; }
+
+    /// <summary>Uses the editor's shader-backed payload to preserve shader-specific parameters and depth state.</summary>
+    public bool PreserveAuthoredShaderMaterialPayloads => true;
+
+    /// <summary>Keeps ordinary built-in materials in the existing platform schema and texture cooker.</summary>
+    public bool CookStandardShaderMaterials => true;
+
+    /// <summary>Contributes the Windows player's shader compilers without constructing any graphics device.</summary>
+    /// <param name="shaderBackendRegistry">Cook registry shared with the editor host and any other loaded platform.</param>
+    public void RegisterShaderBackends(ShaderBackendRegistry shaderBackendRegistry) {
+        ArgumentNullException.ThrowIfNull(shaderBackendRegistry);
+        if (!shaderBackendRegistry.ContainsTarget(ShaderCompileTarget.DirectX9)) {
+            shaderBackendRegistry.Register(new helengine.directx9.DirectX9ShaderBackend());
+        }
+        if (!shaderBackendRegistry.ContainsTarget(ShaderCompileTarget.Vulkan)) {
+            shaderBackendRegistry.Register(new helengine.vulkan.VulkanShaderBackend());
+        }
+    }
 
     /// <summary>
     /// Returns the builder-owned cooked material payload for one Windows material schema request.

@@ -46,6 +46,7 @@ public static class WindowsBuildWorkspace {
         string stagingRoot = Directory.GetCurrentDirectory();
         string builderWorkingRoot = ResolveBuilderWorkingRoot(request.WorkingRoot, stagingRoot);
         WindowsNativeBuildProfileResolution profileResolution = WindowsNativeBuildProfileResolver.Resolve(request.SelectedBuildProfileId);
+        WindowsGraphicsBuilder graphics = WindowsGraphicsBuilder.Resolve(request.SelectedGraphicsProfileId);
         ValidateGeneratedFunctionProfilingConfiguration(profileResolution, request.SelectedCodegenOptionValues);
 
         // An assets-only build (editor Play) stages into the builder working root and never touches the user's output
@@ -162,7 +163,7 @@ public static class WindowsBuildWorkspace {
         CopyStagedPayloadTreeToOutputRoot(contentRoot);
 
         if (assetsOnly) {
-            WriteBuildManifest(request, builderWorkingRoot, contentRoot, sceneEntries, looseAssetEntries, profilerArtifactEntries);
+            WriteBuildManifest(request, graphics, builderWorkingRoot, contentRoot, sceneEntries, looseAssetEntries, profilerArtifactEntries);
             return Task.FromResult(new PlatformBuildReport(
                 diagnostics.Count == 0
                     && sceneOutcomes.TrueForAll(outcome => outcome.OutcomeKind == PlatformBuildItemOutcomeKind.Succeeded)
@@ -189,10 +190,11 @@ public static class WindowsBuildWorkspace {
         try {
             WindowsNativeBuildResult nativeBuildResult = nativeBuildExecutor.Build(
                 repositoryRoot,
-                nativeBuildRoot,
+                graphics.ResolveBuildRoot(nativeBuildRoot),
                 generatedCoreRoot,
                 Path.Combine(stagingRoot, "code"),
                 profileResolution.Profile,
+                graphics,
                 cancellationToken);
             string nativeExecutablePath = nativeBuildResult.ExecutablePath;
             string destinationExecutablePath = Path.Combine(request.OutputRoot, Path.GetFileName(nativeExecutablePath));
@@ -227,7 +229,11 @@ public static class WindowsBuildWorkspace {
                 }
             }
 
+            // The existing packager also retires stale DLSS files when the new native tree has none.
             WindowsDlssRuntimePackaging.Copy(nativeExecutablePath, request.OutputRoot);
+            if (graphics == WindowsGraphicsBuilder.Vulkan) {
+                WindowsVulkanRuntimePackaging.Copy(nativeExecutablePath, request.OutputRoot);
+            }
             nativeBuildSucceeded = true;
             completedItems++;
             progressReporter.Report(new PlatformBuildProgressUpdate(
@@ -256,7 +262,7 @@ public static class WindowsBuildWorkspace {
                 "Native Windows build failed."));
         }
 
-        WriteBuildManifest(request, builderWorkingRoot, contentRoot, sceneEntries, looseAssetEntries, profilerArtifactEntries);
+        WriteBuildManifest(request, graphics, builderWorkingRoot, contentRoot, sceneEntries, looseAssetEntries, profilerArtifactEntries);
 
         bool succeeded = diagnostics.Count == 0
             && sceneOutcomes.TrueForAll(outcome => outcome.OutcomeKind == PlatformBuildItemOutcomeKind.Succeeded)
@@ -445,6 +451,7 @@ public static class WindowsBuildWorkspace {
     /// Writes the build manifest to the working root for traceability.
     /// </summary>
     /// <param name="request">Resolved build request.</param>
+    /// <param name="graphics">Validated player renderer recorded alongside the output.</param>
     /// <param name="builderWorkingRoot">Builder working root that receives the manifest.</param>
     /// <param name="contentRoot">Root the cooked content was staged into: the output root, or the Play staging root for assets-only builds.</param>
     /// <param name="sceneEntries">Resolved scene entries.</param>
@@ -452,6 +459,7 @@ public static class WindowsBuildWorkspace {
     /// <param name="profilerArtifactEntries">Profiler-only native artifacts included in the packaged player.</param>
     static void WriteBuildManifest(
         PlatformBuildRequest request,
+        WindowsGraphicsBuilder graphics,
         string builderWorkingRoot,
         string contentRoot,
         IReadOnlyList<WindowsBuildManifestEntry> sceneEntries,
@@ -459,6 +467,8 @@ public static class WindowsBuildWorkspace {
         IReadOnlyList<WindowsBuildManifestEntry> profilerArtifactEntries) {
         string workingManifestPath = Path.Combine(builderWorkingRoot, "windows-build-manifest.json");
         object manifest = new {
+            GraphicsProfileId = graphics.ProfileId,
+            RenderBackend = graphics.Backend,
             NumericPolicy = request.NumericPolicy.Identity,
             request.Manifest.ProjectId,
             request.Manifest.ProjectVersion,

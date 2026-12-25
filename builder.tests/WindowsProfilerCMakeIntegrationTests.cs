@@ -58,7 +58,8 @@ public sealed class WindowsProfilerCMakeIntegrationTests {
             @"C:\generated",
             @"C:\staged-code",
             @"C:\vs\VsDevCmd.bat",
-            profile
+            profile,
+            WindowsGraphicsBuilder.DirectX11
         ]) ?? throw new InvalidOperationException("The native configure command builder returned no arguments."));
     }
 

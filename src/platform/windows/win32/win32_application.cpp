@@ -5,10 +5,14 @@
 #include "platform/windows/win32/win32_frame_rate_limit.hpp"
 #include "platform/windows/win32/win32_frame_stage_timings.hpp"
 #include "platform/windows/win32/win32_presentation_health.hpp"
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
 #include "platform/windows/win32/win32_secondary_window.hpp"
 #include "platform/windows/win32/win32_debug_rest.hpp"
+#endif
 #include "platform/windows/win32/win32_frame_harness.hpp"
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
 #include "platform/windows/directx11/directx11_pipeline_trace.hpp"
+#endif
 #include "platform/windows/win32/win32_application.hpp"
 #include "platform/windows/win32/win32_desktop_host.hpp"
 
@@ -39,10 +43,12 @@
 #include <sstream>
 #include <stdexcept>
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
 #include "platform/windows/directx11/directx11_back_buffer_capture.hpp"
 #include "platform/windows/directx11/directx11_bootstrap.hpp"
 #include "platform/windows/directx11/directx11_host_fingerprint.hpp"
 #include "platform/windows/directx11/directx11_presenter.hpp"
+#endif
 #include "platform/windows/runtime/runtime_memory_snapshot.hpp"
 #include "platform/windows/runtime/runtime_memory_diagnostics_provider.hpp"
 #include "platform/windows/runtime/runtime_player_profile_configuration_error.hpp"
@@ -58,8 +64,21 @@
 #include "platform/windows/win32/win32_idle_throttle_settings.hpp"
 #include "platform/windows/win32/win32_input_bridge.hpp"
 #include "platform/windows/win32/win32_pointer_window_routing.hpp"
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+#include "platform/windows/directx9/directx9_bootstrap.hpp"
+#include "platform/windows/directx9/directx9_render_manager2d.hpp"
+#include "platform/windows/directx9/directx9_render_manager3d.hpp"
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+#include "platform/windows/vulkan/win32_vulkan_bootstrap.hpp"
+#include "vulkan_frame_trace_scope.hpp"
+#include "vulkan_render_manager_2d.hpp"
+#include "vulkan_render_manager_3d.hpp"
+#else
 #include "platform/windows/win32/win32_overlay_hit_test_controller.hpp"
 #include "platform/windows/win32/win32_render_bridge.hpp"
+#endif
+#include "platform/windows/win32/bmp_image_writer.hpp"
+#include <cstring>
 #include "platform/windows/win32/win32_window.hpp"
 #include "platform/windows/win32/win32_window_mode_settings.hpp"
 
@@ -78,6 +97,9 @@
 #include "HostFileSystemContentStreamSource.hpp"
 #include "ObjectManager.hpp"
 #include "Logger.hpp"
+#if __has_include("LogEntry.hpp")
+#include "LogEntry.hpp"
+#endif
 #include "PlatformInfo.hpp"
 #include "RenderManager2D.hpp"
 #include "RenderManager3D.hpp"
@@ -560,6 +582,12 @@ namespace helengine::windows {
     /// Releases native bootstrap objects after the application loop finishes.
     Win32Application::~Win32Application() {
         ShutdownWindowsTracyProfiler();
+#if __has_include("Core.hpp") && __has_include("LogEntry.hpp")
+        if (CoreMessageThread != 0) {
+            Logger::MessageLogged -= ::Event::Bind(this, &Win32Application::ForwardCoreMessage);
+            CoreMessageThread = 0;
+        }
+#endif
 #if defined(HELENGINE_WINDOWS_DEBUG_RUNTIME_DIAGNOSTICS)
         if (DebugAllocationLogFile != nullptr) {
             std::fclose(DebugAllocationLogFile);
@@ -595,7 +623,7 @@ namespace helengine::windows {
 #endif
     }
 
-    /// Boots the Win32 window and DirectX11 loop and returns the process exit code.
+    /// Boots the Win32 window and native renderer selected by the project's graphics profile.
     int Win32Application::Run() {
         try {
             InitializeConsole();
@@ -619,10 +647,22 @@ namespace helengine::windows {
             WriteLifecycleLog("Host startup began.");
             CreateMainWindow();
             CreateGraphicsBootstrap();
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             CreateSecondaryWindows();
             InitializeWindowsTracyProfiler(Bootstrap->GetDevice(), Bootstrap->GetDeviceContext());
+#endif
+#if __has_include("Core.hpp") && __has_include("LogEntry.hpp")
+            wchar_t binary[2] {};
+            if ((Win32FrameHarness::Enabled() || CommandLineOptions.HasFrameLimit()) &&
+                GetEnvironmentVariableW(L"HELENGINE_BINARY_STDIO", binary, 2) == 1 && binary[0] == L'1') {
+                CoreMessageThread = GetCurrentThreadId();
+                Logger::MessageLogged += ::Event::Bind(this, &Win32Application::ForwardCoreMessage);
+            }
+#endif
             InitializeEngineCore();
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             if (!Win32FrameHarness::Enabled()) { Win32DebugRest::Start(); }
+#endif
             WriteLifecycleLog("Entering render loop.");
 
             if (Win32FrameHarness::Enabled()) {
@@ -666,6 +706,24 @@ namespace helengine::windows {
         WriteLifecycleLog(message.c_str());
         return ExitCode;
     }
+
+#if __has_include("Core.hpp") && __has_include("LogEntry.hpp")
+    /// <summary>Pairs a main-thread Core message with the last completed presentation without touching the command pipe.</summary>
+    void Win32Application::ForwardCoreMessage(::LogEntry entry) {
+        if (GetCurrentThreadId() != CoreMessageThread) { return; }
+        const auto& value = entry.get_Message();
+        std::string message;
+        if (value.size() != 0) { message.assign(value.data(), value.size()); }
+        for (char& ch : message) {
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') { ch = ' '; }
+        }
+        std::ostringstream line;
+        line << "HELENGINE_CORE_LOG_V1 " << RenderedFrameCount << ' ' << SuccessfulPresents << ' ' << ReadyPresents
+            << ' ' << FirstPresentNs << ' ' << LastPresentNs << ' ' << FirstDrawnPresentNs << ' ' << LastDrawnPresentNs
+            << ' ' << LongestPresentGapNs << '\t' << message << '\n';
+        std::cerr << line.str();
+    }
+#endif
 
     /// Attaches to the parent console or creates one so host and engine logs have a stable output target.
     void Win32Application::InitializeConsole() {
@@ -720,6 +778,12 @@ namespace helengine::windows {
     void Win32Application::CreateMainWindow() {
         RuntimePlayerProfile profile = ResolveRuntimePlayerProfile();
         Win32WindowModeSettings windowModeSettings = ResolveWindowModeSettings(profile);
+#if !defined(HELENGINE_WINDOWS_DIRECTX11)
+        if (windowModeSettings.GetWindowMode() != Win32WindowMode::Normal || !CommandLineOptions.GetAdditionalWindows().empty()
+            || CommandLineOptions.HasHitTestProbe() || CommandLineOptions.GetSampleCount() != 1) {
+            throw std::invalid_argument("This renderer supports a single normal game window with one sample per pixel.");
+        }
+#endif
         if (Win32FrameHarness::Enabled() && (CommandLineOptions.ShouldShowWindow() ||
             windowModeSettings.GetWindowMode() != Win32WindowMode::Normal || !CommandLineOptions.GetAdditionalWindows().empty() ||
             CommandLineOptions.HasFrameLimit() || !CommandLineOptions.HasFixedDelta() ||
@@ -806,8 +870,22 @@ namespace helengine::windows {
         WriteLifecycleLog(CommandLineOptions.ShouldShowWindow() ? "Main window loaded and shown." : "Main window initialized hidden.");
     }
 
-    /// Creates the DirectX11 device and presentation resources for the main window.
+    /// Creates presentation resources for the build-selected graphics API.
     void Win32Application::CreateGraphicsBootstrap() {
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+        if (Win32FrameHarness::UseDx9HiddenWindow()) {
+            WriteLifecycleLog("Frame harness desktop=normal-hidden renderer=directx9.");
+        }
+        Bootstrap = std::make_unique<DirectX9Bootstrap>(MainWindow->GetHandle(), MainWindow->GetClientWidth(), MainWindow->GetClientHeight());
+        WriteLifecycleLog("DirectX 9.0c bootstrap initialized.");
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+        wchar_t benchmark[2] {};
+        const bool uncapped = GetEnvironmentVariableW(L"HELENGINE_BENCHMARK_UNCAPPED", benchmark, 2) == 1 && benchmark[0] == L'1';
+        Bootstrap = std::make_unique<Win32VulkanBootstrap>(
+            MainWindow->GetHandle(), MainWindow->GetClientWidth(), MainWindow->GetClientHeight(),
+            (ResolveApplicationDirectoryPath() / "shaders").string(), Win32FrameHarness::Enabled(), uncapped);
+        WriteLifecycleLog((std::string("Vulkan bootstrap initialized on ") + Bootstrap->GetDeviceName()).c_str());
+#else
         Bootstrap = std::make_unique<DirectX11Bootstrap>(
             MainWindow->GetHandle(),
             MainWindow->GetClientWidth(),
@@ -825,6 +903,33 @@ namespace helengine::windows {
             OverlayHitTestController = std::make_unique<Win32OverlayHitTestController>(*Bootstrap, MainWindow->GetHandle(), CommandLineOptions);
         }
         WriteLifecycleLog("DirectX 11 bootstrap initialized.");
+#endif
+    }
+
+    /// Only an explicit capture or private harness inspection reads a game buffer back to the CPU.
+    std::vector<uint8_t> Win32Application::ReadCurrentFrame(int& width, int& height) const {
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+        width = Bootstrap->GetWidth();
+        height = Bootstrap->GetHeight();
+        std::vector<uint8_t> result(static_cast<size_t>(width) * height * 4);
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> system;
+        DirectX9Bootstrap::Check(Bootstrap->GetDevice()->CreateOffscreenPlainSurface(
+            width, height, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, system.GetAddressOf(), nullptr), "CreateOffscreenPlainSurface");
+        Bootstrap->ReadBackbuffer(system.Get());
+        D3DLOCKED_RECT mapped {};
+        DirectX9Bootstrap::Check(system->LockRect(&mapped, nullptr, D3DLOCK_READONLY), "LockRect(backbuffer)");
+        for (int y = 0; y < height; ++y) {
+            auto* row = result.data() + static_cast<size_t>(y) * width * 4;
+            std::memcpy(row, static_cast<const uint8_t*>(mapped.pBits) + static_cast<ptrdiff_t>(y) * mapped.Pitch, width * 4);
+            for (int x = 0; x < width; ++x) { row[x * 4 + 3] = 255; }
+        }
+        DirectX9Bootstrap::Check(system->UnlockRect(), "UnlockRect(backbuffer)");
+        return result;
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+        return Bootstrap->ReadBgra(width, height);
+#else
+        return DirectX11BackBufferCapture(*Bootstrap).ReadBgra(width, height);
+#endif
     }
 
     /// Initializes the generated engine core when it is available in the current build.
@@ -853,12 +958,27 @@ namespace helengine::windows {
         RuntimeSettings.reset(he_create_runtime_platform_settings());
         options->set_PlatformSettingsConfiguration(RuntimeSettings.get());
 
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+        auto* overlay = new DirectX9RenderManager2D(*Bootstrap);
+        EngineRenderManager2D = overlay;
+        EngineRenderManager3D = new DirectX9RenderManager3D(*Bootstrap, *overlay);
+        EngineRenderManager3D->set_ShadowsEnabled(he_get_runtime_shadows_enabled());
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+        auto* overlay = new vulkan::VulkanRenderManager2D(Bootstrap->GetRenderer());
+        EngineRenderManager2D = overlay;
+        auto* scene = new vulkan::VulkanRenderManager3D(Bootstrap->GetRenderer(), *overlay);
+        EngineRenderManager3D = scene;
+        scene->ConfigureMeshBatching(vulkan::VulkanMeshBatchingSettings::FromBuild());
+        scene->SetReadbackEnabled(false);
+        scene->set_ShadowsEnabled(he_get_runtime_shadows_enabled());
+#else
         EngineRenderManager2D = new Win32RenderManager2D(*Bootstrap);
         EngineRenderManager3D = new Win32RenderManager3D(*Bootstrap, *EngineRenderManager2D);
         EngineRenderManager3D->set_ShadowsEnabled(he_get_runtime_shadows_enabled());
         Win32RenderAlphaMode renderAlphaMode = WindowModeSettings->GetWindowMode() == Win32WindowMode::Overlay ? Win32RenderAlphaMode::Premultiplied : Win32RenderAlphaMode::Straight;
         EngineRenderManager2D->ConfigureAlphaMode(renderAlphaMode);
         EngineRenderManager3D->ConfigureAlphaMode(renderAlphaMode, WindowModeSettings->GetOverlayBackground());
+#endif
         EngineAudioBackend = new Win32AudioBackend();
         EngineInputBackend = new Win32InputBackend(MainWindow.get());
 #if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
@@ -870,15 +990,21 @@ namespace helengine::windows {
 #endif
 
         EngineRenderManager3D->AddWindow(
+#if defined(HELENGINE_WINDOWS_VULKAN)
+            1, // The native Vulkan bridge reserves output id 1 for the primary window.
+#else
             reinterpret_cast<intptr_t>(MainWindow->GetHandle()),
+#endif
             MainWindow->GetClientWidth(),
             MainWindow->GetClientHeight());
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         for (const auto& view : SecondaryWindows) {
             EngineRenderManager3D->AddWindow(reinterpret_cast<intptr_t>(view->GetRegisteredHandle()),
                 view->GetWindow().GetClientWidth(), view->GetWindow().GetClientHeight());
             EngineRenderManager3D->SetWindowTag(reinterpret_cast<intptr_t>(view->GetRegisteredHandle()), view->GetTag());
         }
+#endif
 
         PlatformInfo* platformInfo = BuildRuntimePlatformInfo();
         EngineCore->Initialize(EngineRenderManager3D, EngineRenderManager2D, EngineInputBackend, platformInfo, options);
@@ -1440,7 +1566,13 @@ namespace helengine::windows {
     /// Requires the actual current output pipelines rather than inferring readiness from a successfully cleared frame.
     bool Win32Application::IsRenderedOutputReady() const {
 #if __has_include("Core.hpp")
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+        return EngineRenderManager3D && EngineRenderManager3D->get_LastDrawCallCount() > 0;
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+        return EngineRenderManager3D && static_cast<vulkan::VulkanRenderManager3D*>(EngineRenderManager3D)->IsOutputReady(1);
+#else
         return EngineRenderManager3D!=nullptr && EngineRenderManager3D->IsOutputReady();
+#endif
 #else
         return true;
 #endif
@@ -1588,7 +1720,8 @@ namespace helengine::windows {
 
     /// Samples the current renderer cache counters exposed by the Windows bridge.
     RuntimeRenderCounters Win32Application::BuildRenderCounters() const {
-        RuntimeRenderCounters counters;
+        RuntimeRenderCounters counters {};
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         if (EngineRenderManager2D != nullptr) {
             counters.TextureResourceCount = EngineRenderManager2D->GetTextureResourceCount();
             counters.EngineOwnedTextureResourceCount = EngineRenderManager2D->GetEngineOwnedTextureResourceCount();
@@ -1608,6 +1741,7 @@ namespace helengine::windows {
             counters.ModelIndexBufferBytes = EngineRenderManager3D->GetModelIndexBufferBytes();
             counters.MaterialConstantBufferBytes = EngineRenderManager3D->GetMaterialConstantBufferBytes();
         }
+#endif
 
         return counters;
     }
@@ -1945,18 +2079,24 @@ namespace helengine::windows {
             TranslateMessage(&message);
             DispatchMessageW(&message);
             MainWindow->RethrowPendingException();
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             for (const auto& view : SecondaryWindows) { view->GetWindow().RethrowPendingException(); }
+#endif
         }
 
         if(ActivityTracker && ActivityTracker->ConsumeDisplayChange()) RefreshDesktopMonitorBounds();
         MainWindow->ValidateDesktopAttachment();
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         for (const auto& view : SecondaryWindows) { view->GetWindow().ValidateDesktopAttachment(); }
+#endif
         return true;
     }
 
     /// Renders and presents the current frame.
     void Win32Application::RenderFrame(DirectX11PipelineTrace* trace) {
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         Win32DebugRest::Tick(Bootstrap->GetWidth(), Bootstrap->GetHeight(), Bootstrap->IsHdrOutput());
+#endif
 #if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
         if (!ApplicationServices) Win32UiTextUtils::RefreshTextScale();
 #else
@@ -1964,10 +2104,15 @@ namespace helengine::windows {
 #endif
         HELENGINE_TRACY_ZONE_N("Frame");
         static Win32FrameRateLimit frameRateLimit;
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         HELENGINE_TRACY_PLOT("Render.GpuBudgetSampleMs", Bootstrap->GetLatestGpuRenderMilliseconds());
         { HELENGINE_TRACY_ZONE_N("Frame.RateLimit"); frameRateLimit.Wait(Bootstrap->GetLatestGpuRenderMilliseconds()); }
+#else
+        { HELENGINE_TRACY_ZONE_N("Frame.RateLimit"); frameRateLimit.Wait(0.0); }
+#endif
         const bool immediateFrame = Win32ImmediateFrameRequest::Consume();
         HELENGINE_TRACY_PLOT("Render.ImmediateFrame", immediateFrame ? 1.0 : 0.0);
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         if (MultipleWindowsEnabled) {
             BeginWindowsTracyProfilerFrame();
             try {
@@ -1983,6 +2128,7 @@ namespace helengine::windows {
             CollectWindowsTracyProfilerGpu();
             return;
         }
+#endif
         int clientWidth = MainWindow->GetClientWidth();
         int clientHeight = MainWindow->GetClientHeight();
         if (clientWidth <= 0 || clientHeight <= 0) {
@@ -1992,15 +2138,43 @@ namespace helengine::windows {
 
         BeginWindowsTracyProfilerFrame();
         const char* frameStage = "begin";
+        if (RenderedFrameCount == 0 && CommandLineOptions.HasFrameLimit() && !Win32FrameHarness::Enabled()
+            && !CommandLineOptions.HasCapturePath() && CommandLineOptions.GetFrameLimit() <= 250000) {
+            wchar_t enabled[2]{};
+            if (GetEnvironmentVariableW(L"HELENGINE_WINDOWS_STAGE_TRACE", enabled, 2) == 1 && enabled[0] == L'1') {
+                StageRows.resize(CommandLineOptions.GetFrameLimit());
+            }
+        }
+        const bool recordStages = !StageRows.empty();
+        StageRow stage{};
+        const auto stampStage = [this, &stage, recordStages](size_t slot) {
+            if (recordStages) {
+                stage[slot] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - PlayerMeasurementStart).count();
+            }
+        };
+        stampStage(0);
+#if defined(HELENGINE_WINDOWS_VULKAN) && __has_include("Core.hpp")
+        // Reuse the engine trace only on bounded, normal-window runs. The inspection pipes stay binary.
+        const bool traceVulkan = CommandLineOptions.HasFrameLimit() && !Win32FrameHarness::Enabled()
+            && EngineInitialized && EngineRenderManager3D && vulkan::VulkanFrameTrace::IsEnabled();
+        if (traceVulkan) { vulkan::VulkanFrameTrace::BeginFrame(RenderedFrameCount); }
+#endif
 
         try {
             if (Bootstrap->GetWidth() != clientWidth || Bootstrap->GetHeight() != clientHeight) {
                 frameStage = "resize";
+#if !defined(HELENGINE_WINDOWS_VULKAN)
                 Bootstrap->Resize(clientWidth, clientHeight);
+#endif
 #if __has_include("Core.hpp")
                 if (EngineInitialized && EngineRenderManager3D != nullptr) {
                     EngineRenderManager3D->OnWindowResize(
+#if defined(HELENGINE_WINDOWS_VULKAN)
+                        1,
+#else
                         reinterpret_cast<intptr_t>(MainWindow->GetHandle()),
+#endif
                         clientWidth,
                         clientHeight);
                 }
@@ -2015,19 +2189,29 @@ namespace helengine::windows {
                     WriteSceneDiagnosticsCheckpoint("first_frame_before_update");
                 }
                 frameStage = "engine_update";
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 if (trace) { trace->Begin("update"); }
+#endif
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Update");
+#if defined(HELENGINE_WINDOWS_VULKAN)
+                    vulkan::VulkanFrameTraceScope updateTrace("Core.Update");
+#endif
 #if defined(HELENGINE_WINDOWS_HAS_APPLICATION_SERVICES)
                     if(ApplicationServices) ApplicationServices->Refresh(ActivityTracker && ActivityTracker->ConsumeUiPreferencesChange());
 #endif
+                    stampStage(1);
                     if (CommandLineOptions.HasFixedDelta()) {
                         EngineCore->Update(CommandLineOptions.GetFixedDeltaSeconds());
                     } else {
                         EngineCore->Update();
                     }
+                    stampStage(2);
+                    if (Win32FrameHarness::ObserveUpdates) { Win32FrameHarness::ObserveUpdate(); }
                 }
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 if (trace) { trace->End(); }
+#endif
                 if (shouldTraceFirstFrame) {
                     WriteLifecycleLog("First frame completed EngineCore->Update().");
                     WriteSceneDiagnosticsCheckpoint("first_frame_after_update");
@@ -2044,15 +2228,28 @@ namespace helengine::windows {
                     WriteSceneDiagnosticsCheckpoint("first_frame_after_poll");
                     WriteLifecycleLog("First frame entering EngineCore->Draw().");
                 }
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+                if (!Bootstrap->Begin()) { throw std::runtime_error("Direct3D 9 lost the game render target."); }
+#elif defined(HELENGINE_WINDOWS_DIRECTX11)
                 Bootstrap->BeginTemporalFrame();
                 Bootstrap->BeginGpuRenderSegment();
+#endif
                 frameStage = "engine_draw";
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 if (trace) { trace->Begin("draw"); }
+#endif
                 {
                     HELENGINE_TRACY_ZONE_N("Engine.Draw");
+#if defined(HELENGINE_WINDOWS_VULKAN)
+                    vulkan::VulkanFrameTraceScope drawTrace("Core.Draw");
+#endif
+                    stampStage(3);
                     EngineCore->Draw();
+                    stampStage(4);
                 }
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 if (trace) { trace->End(); }
+#endif
                 EmitWindowsTracyProfilerPlots();
 #if defined(TRACY_ENABLE) && __has_include("IRuntimeCpuProfileSink.hpp")
                 FlushWindowsCpuProfileSink(EngineCore);
@@ -2064,6 +2261,7 @@ namespace helengine::windows {
 #endif
             }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             if (trace) { trace->Begin("resolve"); }
             Bootstrap->ResolveOutput();
             if (trace) {
@@ -2073,44 +2271,115 @@ namespace helengine::windows {
             Bootstrap->EndGpuRenderSegment();
             Bootstrap->EndTemporalFrame();
             if (trace) { trace->End(); }
-            if (BackBufferCapture && CommandLineOptions.ShouldCaptureFrame(RenderedFrameCount)) {
+#else
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+            Bootstrap->End(false);
+#endif
+#endif
+            if (CommandLineOptions.HasCapturePath() && CommandLineOptions.ShouldCaptureFrame(RenderedFrameCount)) {
                 frameStage = "capture";
                 try {
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                     BackBufferCapture->CaptureToBmp(CommandLineOptions.GetCapturePathForFrame(RenderedFrameCount));
+#else
+                    int width, height;
+                    auto pixels = ReadCurrentFrame(width, height);
+                    BmpImageWriter::WriteTopDownBgra32(CommandLineOptions.GetCapturePathForFrame(RenderedFrameCount), width, height, pixels);
+#endif
                 } catch (const std::exception& error) {
                     throw Win32ExitRequest(3, std::string("Back-buffer capture failed: ") + error.what());
                 }
             }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             // Overlay mode only: sample the drawn pixel under the cursor (or the fixed --hit-test-probe point) before
             // it is presented and update the click-through state from it.
             if (OverlayHitTestController) {
                 frameStage = "hit_test";
                 OverlayHitTestController->SampleFrame();
             }
+#endif
 
             if (shouldTraceFirstFrame) {
                 WriteLifecycleLog("First frame entering Presenter->RenderFrame().");
             }
             frameStage = "present";
+            stampStage(5);
             HRESULT presentResult = S_OK;
             {
                 HELENGINE_TRACY_ZONE_N("Frame.PacingAndIdle");
                 if (Win32FrameHarness::Enabled()) {
                     // Keep the resolved back buffer readable until the next update, including while paused.
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                     Bootstrap->GetDeviceContext()->Flush();
+#endif
                 } else {
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+                    presentResult = Bootstrap->GetDevice()->Present(nullptr, nullptr, nullptr, nullptr);
+                    DirectX9Bootstrap::Check(presentResult, "Present");
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+                    {
+                        vulkan::VulkanFrameTraceScope presentTrace("Host.Present");
+                        if (!Bootstrap->Present()) {
+                            presentTrace.Finish();
+                            vulkan::VulkanFrameTrace::DiscardFrame();
+                            CollectWindowsTracyProfilerGpu();
+                            return;
+                        }
+                    }
+#else
                     Win32DebugRest::BeforePresent(*Bootstrap);
                     presentResult = Presenter->RenderFrame(immediateFrame);
                     Win32DebugRest::Presented(presentResult == S_OK);
-                    Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(),presentResult,IsStartupSceneReady(),IsRenderedOutputReady());
+#endif
+                    stampStage(6);
+                    const bool startupReady = IsStartupSceneReady();
+                    const bool outputReady = IsRenderedOutputReady();
+                    if (CommandLineOptions.HasFrameLimit() && presentResult == S_OK) {
+                        const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - PlayerMeasurementStart).count();
+                        if (SuccessfulPresents == 0) {
+                            FirstPresentNs = timestamp;
+                        } else {
+                            LongestPresentGapNs = (std::max)(LongestPresentGapNs, timestamp - LastPresentNs);
+                        }
+                        LastPresentNs = timestamp;
+                        ++SuccessfulPresents;
+                        // An initialized pipeline can still have only cleared the render target.
+#if __has_include("Core.hpp")
+                        const bool geometrySubmitted = EngineRenderManager3D && EngineRenderManager3D->get_LastDrawCallCount() > 0;
+                        if (recordStages) {
+                            stage[7] = timestamp;
+                            stage[8] = EngineRenderManager3D ? EngineRenderManager3D->get_LastDrawCallCount() : 0;
+                            stage[9] = startupReady && outputReady && geometrySubmitted ? 1 : 0;
+                        }
+#else
+                        const bool geometrySubmitted = false;
+#endif
+                        if (startupReady && outputReady && geometrySubmitted) {
+                            if (ReadyPresents == 0) { FirstDrawnPresentNs = timestamp; }
+                            LastDrawnPresentNs = timestamp;
+                            ++ReadyPresents;
+                        }
+                    }
+                    Win32PresentationHealth::RecordPresentation(MainWindow->GetHandle(), presentResult, startupReady, outputReady);
                 }
             }
+#if defined(HELENGINE_WINDOWS_VULKAN) && __has_include("Core.hpp")
+            if (traceVulkan) {
+                auto* scene = static_cast<vulkan::VulkanRenderManager3D*>(EngineRenderManager3D);
+                vulkan::VulkanFrameTrace::EndFrame(std::cerr, scene->get_LastDrawCallCount(), scene->GetLastVisibleMeshSamples(),
+                    scene->GetRootMaterialCacheHits(), scene->GetRootMaterialCacheMisses(), clientWidth, clientHeight, scene->IsOutputReady(1));
+            }
+#endif
             if (CommandLineOptions.HasFrameLimit()) {
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                 if (HostFingerprint->RecordPresent(presentResult)) {
                     std::string presentFailureMessage = DirectX11HostFingerprint::DescribePresentFailure(presentResult);
                     WriteLifecycleLog(presentFailureMessage.c_str());
                 }
+#endif
+                if (recordStages) { StageRows.at(RenderedFrameCount) = stage; }
                 RenderedFrameCount++;
                 if (CurrentFrameIsIdle) {
                     IdleFrameCount++;
@@ -2118,8 +2387,49 @@ namespace helengine::windows {
                     ActiveFrameCount++;
                 }
                 if (RenderedFrameCount >= CommandLineOptions.GetFrameLimit()) {
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
                     std::string fingerprintLine = HostFingerprint->Describe(RenderedFrameCount, IdleFramePacer != nullptr, IdleFrameCount, ActiveFrameCount, WindowModeSettings->GetWindowMode());
                     WriteLifecycleLog(fingerprintLine.c_str());
+#else
+                    WriteLifecycleLog(("Native frame limit reached. Frames=" + std::to_string(RenderedFrameCount)).c_str());
+#endif
+                    // Emit only raw counters once, after the last present. The C# harness validates
+                    // coverage and derives rates. Frame inspection never enters this live path.
+                    std::ostringstream presentation;
+                    presentation << "HELENGINE_WINDOWS_PRESENT {\"renderer\":\""
+#if defined(HELENGINE_WINDOWS_DIRECTX9)
+                        << "directx9"
+#elif defined(HELENGINE_WINDOWS_VULKAN)
+                        << "vulkan"
+#else
+                        << "directx11"
+#endif
+                        << "\",\"width\":" << MainWindow->GetClientWidth()
+                        << ",\"height\":" << MainWindow->GetClientHeight()
+                        << ",\"frames\":" << RenderedFrameCount
+                        << ",\"successful\":" << SuccessfulPresents
+                        << ",\"drawn\":" << ReadyPresents
+                        << ",\"idle\":" << IdleFrameCount
+                        << ",\"firstNs\":" << FirstPresentNs
+                        << ",\"lastNs\":" << LastPresentNs
+                        << ",\"firstDrawnNs\":" << FirstDrawnPresentNs
+                        << ",\"lastDrawnNs\":" << LastDrawnPresentNs
+                        << ",\"longestGapNs\":" << LongestPresentGapNs << "}";
+                    WriteLifecycleLog(presentation.str().c_str());
+                    if (recordStages) {
+                        std::ostringstream rows;
+                        size_t ordinal = 0;
+                        for (const auto& row : StageRows) {
+                            rows << "HELENGINE_WINDOWS_STAGE_V1 " << ++ordinal;
+                            for (auto value : row) { rows << ' ' << value; }
+                            rows << '\n';
+                            if (ordinal % 256 == 0) {
+                                std::cerr << rows.str();
+                                rows.str("");
+                            }
+                        }
+                        std::cerr << rows.str();
+                    }
                     WriteSceneDiagnosticsCheckpoint("frame_limit");
                     WriteHitTestProbeResult();
                     PostQuitMessage(0);
@@ -2152,12 +2462,14 @@ namespace helengine::windows {
             return;
         }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         // --hit-test-probe is only accepted in overlay mode, so the hit-test controller exists here.
         std::string hitTestLine = OverlayHitTestController->DescribeProbeResult();
         WriteLifecycleLog(hitTestLine.c_str());
         if (!OverlayHitTestController->HasProbeAlpha()) {
             throw Win32ExitRequest(3, "The --hit-test-probe readback never completed, so the probe alpha is unknown.");
         }
+#endif
     }
 
     /// Runs the opt-in idle-throttled render loop until WM_QUIT: while the player is idle it sleeps in
@@ -2200,6 +2512,7 @@ namespace helengine::windows {
                 break;
             }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
             if (WindowModeSettings->GetWindowMode() == Win32WindowMode::Overlay) {
                 // While click-through is on the overlay receives no mouse messages, so the tracker cannot see the
                 // cursor moving over transparent areas: the hit-test controller reports a cursor move inside the
@@ -2214,6 +2527,7 @@ namespace helengine::windows {
                     ActivityTracker->MarkActivity();
                 }
             }
+#endif
 
             long long frameStartMilliseconds = Win32IdleFramePacer::ToMilliseconds(std::chrono::steady_clock::now());
             long long frameActivityMilliseconds = Win32IdleFramePacer::ToMilliseconds(ActivityTracker->GetLastActivity());
@@ -3118,6 +3432,7 @@ namespace helengine::windows {
     void Win32Application::RefreshDesktopMonitorBounds() {
         if(DesktopMonitorRectangles.empty()) return;
         const auto current=Win32DesktopHost::GetMonitorRectangles();
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         for(const auto& view : SecondaryWindows) {
             HWND window=view->GetWindow().GetHandle();
             if(!window || (view->GetMode()!=Win32WindowMode::Overlay && view->GetMode()!=Win32WindowMode::Desktop && view->GetMode()!=Win32WindowMode::Shell)) continue;
@@ -3125,6 +3440,7 @@ namespace helengine::windows {
             if(Win32DesktopHost::RemapMonitorRectangle(DesktopMonitorRectangles,current,previous,target))
                 view->GetWindow().SetPhysicalBounds(target);
         }
+#endif
         MainWindow->SetPhysicalBounds(current.front());
         DesktopMonitorRectangles=current;
         std::string message="Display event applied: primary="+std::to_string(current.front().right-current.front().left)
@@ -3132,6 +3448,7 @@ namespace helengine::windows {
         WriteLifecycleLog(message.c_str());
     }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
     /// Creates independent secondary presentation resources after process DPI and the primary device are ready.
     void Win32Application::CreateSecondaryWindows() {
         std::vector<Win32AdditionalWindowSettings> windows = CommandLineOptions.GetAdditionalWindows();
@@ -3152,17 +3469,21 @@ namespace helengine::windows {
             WriteLifecycleLog(message.c_str());
         }
     }
+#endif
 
     /// Checks visible views so hidden outputs suspend rendering while visible secondary views remain active.
     bool Win32Application::HasRenderableWindow() const {
         if (IsWindowVisible(MainWindow->GetHandle()) && MainWindow->GetClientWidth() > 0 && MainWindow->GetClientHeight() > 0) { return true; }
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
         for (const auto& view : SecondaryWindows) {
             if (IsWindowVisible(view->GetWindow().GetHandle()) && view->GetWindow().GetClientWidth() > 0
                 && view->GetWindow().GetClientHeight() > 0) { return true; }
         }
+#endif
         return false;
     }
 
+#if defined(HELENGINE_WINDOWS_DIRECTX11)
     /// Retains focused keyboard input while routing the pointer into the actual opaque overlay under the cursor.
     void Win32Application::SelectMultiWindowInput() {
 #if __has_include("Core.hpp")
@@ -3356,6 +3677,7 @@ namespace helengine::windows {
         throw std::runtime_error("Multiple windows require the generated engine core.");
 #endif
     }
+#endif
 
 }
 
